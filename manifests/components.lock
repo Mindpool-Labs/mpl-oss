@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "lock_version": "1.0.0",
+  "components": [
+    {
+      "id": "bowline",
+      "pillar": "oips",
+      "repo": "https://github.com/Mindpool-Labs/bowline",
+      "version": "v0.2.0",
+      "license": "Apache-2.0",
+      "role": "Content-free allocation and KV-cache placement"
+    },
+    {
+      "id": "tack",
+      "pillar": "oips",
+      "repo": "https://github.com/Mindpool-Labs/tack",
+      "version": "v1.2.0",
+      "license": "Apache-2.0",
+      "role": "System 1 calibrated judgment (advisory_observe)"
+    },
+    {
+      "id": "keel",
+      "pillar": "oips",
+      "repo": "https://github.com/Mindpool-Labs/keel",
+      "version": "v0.1.0",
+      "license": "Apache-2.0",
+      "role": "System 2 verified vertical SLM daemon and deterministic SQL validator"
+    },
+    {
+      "id": "task-runtime",
+      "pillar": "oags",
+      "repo": "https://github.com/Mindpool-Labs/task-runtime",
+      "version": "v0.2.1",
+      "license": "Apache-2.0",
+      "role": "Local authority, scoped grants, CLI approvals, and Ed25519 evidence chains"
+    },
+    {
+      "id": "mindpool-fips",
+      "pillar": "crypto",
+      "repo": "https://github.com/Mindpool-Labs/mindpool-fips",
+      "version": "v0.1.0",
+      "license": "Apache-2.0",
+      "role": "FIPS-capable cryptographic substrate (--features fips / aws-lc-fips-sys)"
+    },
+    {
+      "id": "llama-server",
+      "pillar": "oips",
+      "repo": "https://github.com/ggml-org/llama.cpp",
+      "version": "b4900",
+      "license": "MIT",
+      "role": "Local GGUF inference server bound to 0o600 Unix socket"
+    }
+  ]
+}

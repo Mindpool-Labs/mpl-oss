@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>mpl studio — Mindpool Sovereign AI Local Workbench</title>
+  <link rel="stylesheet" href="/assets/studio.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">mpl studio</span>
+      <span class="subtitle">Sovereign AI Infrastructure · Loopback 127.0.0.1</span>
+    </div>
+    <div class="status-pill" id="session-status">Authenticating session...</div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="models" role="tab">1. Model Hub</button>
+    <button class="tab" data-tab="oips" role="tab">2. Pillar 01 (OIPS)</button>
+    <button class="tab" data-tab="oags" role="tab">3. Pillar 02 (OAGS)</button>
+    <button class="tab" data-tab="sovereignty" role="tab">4. FIPS &amp; Academy</button>
+  </nav>
+
+  <main class="container">
+    <section id="panel-models" class="panel active">
+      <h2>Release-Pinned Open Weights (Mindpool-Labs)</h2>
+      <p class="muted">Every pullable pack is verified against compiled-in SHA-256 catalog digests and exact Hugging Face commit SHAs.</p>
+      <div id="catalog-list" class="grid"></div>
+    </section>
+
+    <section id="panel-oips" class="panel">
+      <h2>Pillar 01 Workbench — Bowline · Tack · Keel</h2>
+      <p class="muted">Generic declarative Capability Pack runner. Evaluates static sample and adversarial cases with compiled-in Rust validators.</p>
+      <div id="oips-packs" class="stack"></div>
+      <pre id="oips-output" class="console">Select a sample or adversarial case to run...</pre>
+    </section>
+
+    <section id="panel-oags" class="panel">
+      <h2>Pillar 02 Governance Inspector — Task Runtime</h2>
+      <div id="oags-mode-banner" class="banner"></div>
+      <div id="oags-grants" class="stack"></div>
+      <pre id="oags-output" class="console">No governance actions recorded yet.</pre>
+    </section>
+
+    <section id="panel-sovereignty" class="panel">
+      <h2>Sovereignty, mindpool-fips &amp; Academy Lab Preview</h2>
+      <div id="fips-card" class="card"></div>
+      <div class="lab-actions">
+        <button class="btn" data-lab="l2-placement">Preview L2 (OIPS)</button>
+        <button class="btn" data-lab="l3a-governance">Preview L3A (OAGS)</button>
+        <button class="btn" data-lab="l3b-public-sector">Preview L3B (Public Sector)</button>
+      </div>
+      <pre id="lab-output" class="console">Run a local lab preview to inspect checks_map and sanitized evidence digest.</pre>
+    </section>
+  </main>
+
+  <script src="/assets/studio.js" defer></script>
+</body>
+</html>

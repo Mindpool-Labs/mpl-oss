@@ -1,0 +1,38 @@
+[package]
+name = "mpl-oss"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Mindpool Developer Edition CLI and embedded localhost Studio for Sovereign AI infrastructure"
+repository = "https://github.com/Mindpool-Labs/mpl-oss"
+readme = "README.md"
+
+[[bin]]
+name = "mpl"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+directories = "5"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+flate2 = "1"
+hex = "0.4"
+keyring = { version = "3", features = ["apple-native", "linux-native"] }
+libc = "0.2"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tar = "0.4"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "signal", "fs"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tower = "0.5"
