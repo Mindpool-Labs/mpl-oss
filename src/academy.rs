@@ -10,7 +10,10 @@ use zeroize::Zeroizing;
 
 use crate::bundle::{export_bundle, import_bundle};
 use crate::fips::run_fips_check;
-use crate::oags::{decide_fixture_grant, verify_evidence_manifest};
+use crate::oags::{
+    decide_fixture_grant, fixture_authority_pubkey_path, load_enrolled_verifying_key,
+    verify_evidence_manifest,
+};
 use crate::oips::run_oips_demo;
 use crate::runtime_dir::{ensure_private_dir, RuntimePaths};
 use crate::trust::{sha256_hex, Catalog};
@@ -312,14 +315,17 @@ fn execute_local_lab_checks_in_dir(
             })
         }
         "l3a-governance" => {
-            let (_, manifest, authority_vk) = decide_fixture_grant(
+            let (_, manifest) = decide_fixture_grant(
                 &isolated_paths,
                 "gr-oags-001",
                 true,
                 Some(nonce.to_string()),
             )
             .map_err(|e| AcademyError::LabExecution(e.to_string()))?;
-            let sig_ok = verify_evidence_manifest(&manifest, &authority_vk).is_ok();
+            let enrolled_vk =
+                load_enrolled_verifying_key(&fixture_authority_pubkey_path(&isolated_paths))
+                    .map_err(|e| AcademyError::LabExecution(e.to_string()))?;
+            let sig_ok = verify_evidence_manifest(&manifest, &enrolled_vk).is_ok();
             let isolated = isolated_paths.oags_state_dir != isolated_paths.oips_state_dir;
             checks.insert("oags_state_isolated".into(), isolated);
             checks.insert("grant_fixture_decided".into(), true);
@@ -327,6 +333,7 @@ fn execute_local_lab_checks_in_dir(
             serde_json::json!({
                 "pillar": "oags",
                 "execution_mode": execution_mode,
+                "authority_key_source": "fixture_enrolled",
                 "evidence_manifest": manifest
             })
         }

@@ -342,9 +342,9 @@ async fn api_oags_grants(State(state): State<StudioState>, headers: HeaderMap) -
     if let Err(resp) = check_protected_get(&headers, &state) {
         return resp;
     }
-    let grants = if state.fixtures_only {
+    let (grants, authority_connected) = if state.fixtures_only {
         match list_fixture_grants_readonly(&state.paths) {
-            Ok(g) => g,
+            Ok(g) => (g, true),
             Err(e) => {
                 return with_security_headers(
                     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -352,11 +352,15 @@ async fn api_oags_grants(State(state): State<StudioState>, headers: HeaderMap) -
             }
         }
     } else {
-        list_live_grants_over_socket(&state.paths).await
+        match list_live_grants_over_socket(&state.paths).await {
+            Ok(g) => (g, true),
+            Err(_) => (Vec::new(), false),
+        }
     };
     with_security_headers(
         Json(serde_json::json!({
             "fixtures_only": state.fixtures_only,
+            "authority_connected": authority_connected,
             "grants": grants
         }))
         .into_response(),
@@ -388,7 +392,7 @@ async fn api_oags_fixture_decide(
         );
     }
     match decide_fixture_grant(&state.paths, &req.grant_id, req.approve, None) {
-        Ok((grant, manifest, _vk)) => with_security_headers(
+        Ok((grant, manifest)) => with_security_headers(
             Json(serde_json::json!({
                 "grant": grant,
                 "evidence_manifest": manifest

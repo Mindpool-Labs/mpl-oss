@@ -246,8 +246,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Demo { fixtures_only } => {
             let oips_res = run_oips_demo(&catalog, &paths, fixtures_only)?;
             if fixtures_only {
-                let (grant, manifest, _vk) =
-                    decide_fixture_grant(&paths, "gr-oags-001", true, None)?;
+                let (grant, manifest) = decide_fixture_grant(&paths, "gr-oags-001", true, None)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -276,7 +275,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             fixtures_only,
         } => {
             if fixtures_only {
-                let (grant, manifest, _vk) = decide_fixture_grant(&paths, &grant_id, !deny, None)?;
+                let (grant, manifest) = decide_fixture_grant(&paths, &grant_id, !deny, None)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({

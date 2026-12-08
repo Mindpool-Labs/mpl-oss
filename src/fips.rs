@@ -1,8 +1,21 @@
-use std::process::Command;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 pub const FIPS_MANDATORY_DISCLAIMER: &str = "This mpl CLI binary has FIPS mode disabled (standard rustls). The separate mindpool-fips crate supports an optional FIPS-capable cryptographic module build (--features fips / aws-lc-fips-sys); it is not CMVP-validated unless a specific module certificate is cited.";
+
+const TRUSTED_GO_PATHS: &[&str] = &[
+    "/usr/local/go/bin/go",
+    "/opt/homebrew/bin/go",
+    "/usr/local/bin/go",
+    "/usr/bin/go",
+];
+
+const TRUSTED_CMAKE_PATHS: &[&str] = &[
+    "/opt/homebrew/bin/cmake",
+    "/usr/local/bin/cmake",
+    "/usr/bin/cmake",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FipsCheckReport {
@@ -14,20 +27,15 @@ pub struct FipsCheckReport {
     pub disclaimer: String,
 }
 
-fn probe_tool_sanitized(bin: &str, arg: &str) -> bool {
-    let safe_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
-    Command::new(bin)
-        .arg(arg)
-        .env_clear()
-        .env("PATH", safe_path)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// Side-effect-free check of fixed trusted system locations (never executes programs from
+/// inherited `PATH` during a `GET` request).
+fn trusted_binary_present(candidates: &[&str]) -> bool {
+    candidates.iter().any(|p| Path::new(p).is_file())
 }
 
 pub fn run_fips_check() -> FipsCheckReport {
-    let go_ok = probe_tool_sanitized("go", "version");
-    let cmake_ok = probe_tool_sanitized("cmake", "--version");
+    let go_ok = trusted_binary_present(TRUSTED_GO_PATHS);
+    let cmake_ok = trusted_binary_present(TRUSTED_CMAKE_PATHS);
     let status = if go_ok && cmake_ok {
         "build_tools_detected_cli_fips_disabled"
     } else {

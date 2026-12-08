@@ -1,19 +1,23 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::OffsetDateTime;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use zeroize::Zeroizing;
 
 use crate::runtime_dir::RuntimePaths;
 use crate::trust::sha256_hex;
+
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SOCKET_RESPONSE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum OagsError {
@@ -23,8 +27,10 @@ pub enum OagsError {
     GrantAlreadyDecided(String),
     #[error("live task-runtime approvals require the CLI (`mpl approve <grant-id>`) over the 0o600 Unix socket")]
     LiveApprovalForbiddenInBrowser,
-    #[error("live task-runtime authority socket unavailable at {0}; start task-runtime or pass --fixtures-only")]
+    #[error("live task-runtime authority socket unavailable or invalid at {0}; start task-runtime or pass --fixtures-only")]
     LiveAuthorityUnavailable(PathBuf),
+    #[error("enrolled authority public key missing or invalid at {0}")]
+    AuthorityKeyMissing(PathBuf),
     #[error("live authority rejected request: {0}")]
     AuthorityRejected(String),
     #[error("evidence signature verification failed: {0}")]
@@ -111,48 +117,90 @@ fn fixture_authority_key_path(paths: &RuntimePaths) -> PathBuf {
     paths.oags_fixtures_dir.join("fixture-authority.key")
 }
 
-/// Loads or initializes the enrolled fixture-mode authority Ed25519 signing key (`0o600`).
+pub fn fixture_authority_pubkey_path(paths: &RuntimePaths) -> PathBuf {
+    paths.oags_fixtures_dir.join("authority.pub")
+}
+
+pub fn live_authority_pubkey_path(paths: &RuntimePaths) -> PathBuf {
+    paths.oags_state_dir.join("authority.pub")
+}
+
+/// Reads an independently enrolled 32-byte Ed25519 verifying key (64-char hex) from `path`.
+pub fn load_enrolled_verifying_key(path: &Path) -> Result<VerifyingKey, OagsError> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| OagsError::AuthorityKeyMissing(path.to_path_buf()))?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 || meta.len() > 256 {
+        return Err(OagsError::AuthorityKeyMissing(path.to_path_buf()));
+    }
+    let mut text = String::new();
+    f.read_to_string(&mut text)?;
+    let bytes =
+        hex::decode(text.trim()).map_err(|_| OagsError::AuthorityKeyMissing(path.to_path_buf()))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| OagsError::AuthorityKeyMissing(path.to_path_buf()))?;
+    VerifyingKey::from_bytes(&arr).map_err(|_| OagsError::AuthorityKeyMissing(path.to_path_buf()))
+}
+
+/// Loads or exclusively initializes the enrolled fixture-mode authority Ed25519 keypair (`0o600`),
+/// publishing its public key to `oags-fixtures/authority.pub` without clobbering an existing key.
 pub fn load_or_create_fixture_authority_key(paths: &RuntimePaths) -> Result<SigningKey, OagsError> {
     let key_path = fixture_authority_key_path(paths);
-    if key_path.exists() {
-        let mut f = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&key_path)?;
-        let meta = f.metadata()?;
-        if !meta.file_type().is_file() || meta.nlink() != 1 {
-            return Err(OagsError::EvidenceVerification(
-                "fixture authority key must be an unshared regular file".into(),
-            ));
-        }
-        let mut raw = Zeroizing::new(Vec::new());
-        f.read_to_end(&mut raw)?;
-        let arr: [u8; 32] = raw
-            .as_slice()
-            .try_into()
-            .map_err(|_| OagsError::EvidenceVerification("invalid authority key length".into()))?;
-        return Ok(SigningKey::from_bytes(&arr));
-    }
+    let pub_path = fixture_authority_pubkey_path(paths);
 
+    // Attempt exclusive creation first so concurrent callers never overwrite each other's key.
     let mut csprng = OsRng;
-    let key = SigningKey::generate(&mut csprng);
-    let tmp = paths
-        .oags_fixtures_dir
-        .join(format!(".authority-{}.tmp", rand::random::<u64>()));
-    let mut f = OpenOptions::new()
+    let candidate = SigningKey::generate(&mut csprng);
+    match OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)?;
-    f.write_all(&key.to_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, &key_path)?;
-    Ok(key)
+        .open(&key_path)
+    {
+        Ok(mut f) => {
+            f.write_all(&candidate.to_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            let pub_hex = hex::encode(candidate.verifying_key().to_bytes());
+            let mut pf = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&pub_path)?;
+            pf.write_all(pub_hex.as_bytes())?;
+            pf.sync_all()?;
+            Ok(candidate)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&key_path)?;
+            let meta = f.metadata()?;
+            if !meta.file_type().is_file() || meta.nlink() != 1 {
+                return Err(OagsError::EvidenceVerification(
+                    "fixture authority key must be an unshared regular file".into(),
+                ));
+            }
+            let mut raw = Zeroizing::new(Vec::new());
+            f.read_to_end(&mut raw)?;
+            let arr: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
+                OagsError::EvidenceVerification("invalid authority key length".into())
+            })?;
+            Ok(SigningKey::from_bytes(&arr))
+        }
+        Err(e) => Err(OagsError::Io(e)),
+    }
 }
 
-/// Returns the default synthetic fixture grants without mutating disk (side-effect free for GET).
+/// Returns default synthetic fixture grants without mutating disk (side-effect free for GET).
 pub fn default_fixture_grants() -> Vec<ScopedGrant> {
     let now = OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
@@ -181,9 +229,7 @@ pub fn default_fixture_grants() -> Vec<ScopedGrant> {
     ]
 }
 
-/// Side-effect-free read of grants.
-/// - In fixture mode, reads `oags-fixtures/grants.json` (or returns in-memory defaults without writing).
-/// - In live mode, reads strictly from the live `task-runtime.sock` Unix socket (returns empty if offline).
+/// Side-effect-free read of fixture grants.
 pub fn list_fixture_grants_readonly(paths: &RuntimePaths) -> Result<Vec<ScopedGrant>, OagsError> {
     let store = fixture_grants_path(paths);
     if !store.exists() {
@@ -227,13 +273,32 @@ fn save_fixture_grants_atomic(
 }
 
 /// Decides a **fixture** grant in `oags-fixtures/` (NEVER touches live `oags/` state).
-/// Enforces pending-state precondition, signs and appends evidence BEFORE committing grant state.
+/// Uses an exclusive lockfile so concurrent fixture decisions cannot race or produce
+/// conflicting signed evidence.
 pub fn decide_fixture_grant(
     paths: &RuntimePaths,
     grant_id: &str,
     approve: bool,
     nonce: Option<String>,
-) -> Result<(ScopedGrant, EvidenceManifest, VerifyingKey), OagsError> {
+) -> Result<(ScopedGrant, EvidenceManifest), OagsError> {
+    let lock_path = paths.oags_fixtures_dir.join(".fixture-decision.lock");
+    let _lock = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|_| {
+            OagsError::AuthorityRejected("concurrent fixture decision in progress; retry".into())
+        })?;
+    struct LockGuard(PathBuf);
+    impl Drop for LockGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _guard = LockGuard(lock_path);
+
     let mut grants = list_fixture_grants_readonly(paths)?;
     let Some(grant) = grants.iter_mut().find(|g| g.grant_id == grant_id) else {
         return Err(OagsError::GrantNotFound(grant_id.to_string()));
@@ -246,8 +311,6 @@ pub fn decide_fixture_grant(
     }
 
     let authority_key = load_or_create_fixture_authority_key(paths)?;
-    let verifying_key = authority_key.verifying_key();
-
     let payload = EvidencePayloadV1 {
         schema_version: 1,
         task_id: grant.task_id.clone(),
@@ -267,7 +330,6 @@ pub fn decide_fixture_grant(
     };
     let manifest = sign_evidence_manifest(&authority_key, payload)?;
 
-    // Persist evidence first so a failure cannot leave a decided grant without evidence.
     let log_path = fixture_evidence_log(paths);
     let mut log_file = OpenOptions::new()
         .create(true)
@@ -293,7 +355,7 @@ pub fn decide_fixture_grant(
     let updated = grant.clone();
     save_fixture_grants_atomic(paths, &grants)?;
 
-    Ok((updated, manifest, verifying_key))
+    Ok((updated, manifest))
 }
 
 #[derive(Debug, Serialize)]
@@ -304,11 +366,13 @@ struct LiveAuthorityRpcRequest<'a> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LiveAuthorityListResponse {
     grants: Vec<ScopedGrant>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LiveAuthorityDecideResponse {
     ok: bool,
     error: Option<String>,
@@ -316,46 +380,84 @@ struct LiveAuthorityDecideResponse {
     evidence_manifest: Option<EvidenceManifest>,
 }
 
-/// Queries pending grants from the live `task-runtime` `0o600` Unix socket (strictly read-only).
-/// Returns an empty list if `task-runtime` is not running.
-pub async fn list_live_grants_over_socket(paths: &RuntimePaths) -> Vec<ScopedGrant> {
+fn validate_live_socket_metadata(sock_path: &Path) -> Result<(), OagsError> {
+    let meta = fs::symlink_metadata(sock_path)
+        .map_err(|_| OagsError::LiveAuthorityUnavailable(sock_path.to_path_buf()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return Err(OagsError::LiveAuthorityUnavailable(sock_path.to_path_buf()));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(OagsError::LiveAuthorityUnavailable(sock_path.to_path_buf()));
+    }
+    Ok(())
+}
+
+async fn read_bounded_socket_line(stream: UnixStream) -> Result<String, OagsError> {
+    let mut buf = Vec::new();
+    let mut limited = stream.take(MAX_SOCKET_RESPONSE_BYTES + 1);
+    tokio::time::timeout(SOCKET_IO_TIMEOUT, limited.read_to_end(&mut buf))
+        .await
+        .map_err(|_| OagsError::AuthorityRejected("task-runtime socket read timed out".into()))??;
+    if buf.len() as u64 > MAX_SOCKET_RESPONSE_BYTES {
+        return Err(OagsError::AuthorityRejected(
+            "task-runtime socket response exceeded 64 KiB cap".into(),
+        ));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| OagsError::AuthorityRejected("non-UTF-8 socket response".into()))?;
+    Ok(text.lines().next().unwrap_or("").to_string())
+}
+
+/// Queries pending grants from the live `task-runtime` `0o600` Unix socket (strictly read-only,
+/// bounded read + 5s timeout). Returns `Err` when the live authority is offline or invalid.
+pub async fn list_live_grants_over_socket(
+    paths: &RuntimePaths,
+) -> Result<Vec<ScopedGrant>, OagsError> {
     let sock_path = paths.oags_socket("task-runtime");
-    let Ok(mut stream) = UnixStream::connect(&sock_path).await else {
-        return Vec::new();
-    };
+    validate_live_socket_metadata(&sock_path)?;
+
+    let mut stream = tokio::time::timeout(SOCKET_IO_TIMEOUT, UnixStream::connect(&sock_path))
+        .await
+        .map_err(|_| OagsError::LiveAuthorityUnavailable(sock_path.clone()))?
+        .map_err(|_| OagsError::LiveAuthorityUnavailable(sock_path.clone()))?;
+
     let req = serde_json::to_string(&LiveAuthorityRpcRequest {
         action: "list_grants",
         grant_id: None,
         approve: None,
-    })
-    .unwrap_or_default();
-    if stream
-        .write_all(format!("{req}\n").as_bytes())
-        .await
-        .is_err()
-    {
-        return Vec::new();
-    }
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    if reader.read_line(&mut line).await.is_err() {
-        return Vec::new();
-    }
-    serde_json::from_str::<LiveAuthorityListResponse>(&line)
-        .map(|r| r.grants)
-        .unwrap_or_default()
+    })?;
+    tokio::time::timeout(
+        SOCKET_IO_TIMEOUT,
+        stream.write_all(format!("{req}\n").as_bytes()),
+    )
+    .await
+    .map_err(|_| OagsError::AuthorityRejected("socket write timed out".into()))??;
+    let _ = stream.shutdown().await;
+
+    let line = read_bounded_socket_line(stream).await?;
+    let resp: LiveAuthorityListResponse = serde_json::from_str(&line)?;
+    Ok(resp.grants)
 }
 
 /// Sends a live approval/denial decision strictly over the `0o600` `task-runtime.sock`
-/// Unix socket. Fails closed if `task-runtime` is unavailable or rejects the decision.
+/// Unix socket, then verifies the returned Ed25519 receipt against the independently enrolled
+/// `<oags_state_dir>/authority.pub`, the requested `grant_id`, the requested `decision`,
+/// and `is_fixture == false` before reporting success.
 pub async fn decide_live_grant_over_socket(
     paths: &RuntimePaths,
     grant_id: &str,
     approve: bool,
 ) -> Result<(ScopedGrant, EvidenceManifest), OagsError> {
     let sock_path = paths.oags_socket("task-runtime");
-    let mut stream = UnixStream::connect(&sock_path)
+    validate_live_socket_metadata(&sock_path)?;
+
+    // Independently load the enrolled live authority verifying key BEFORE trusting any reply.
+    let live_vk = load_enrolled_verifying_key(&live_authority_pubkey_path(paths))?;
+
+    let mut stream = tokio::time::timeout(SOCKET_IO_TIMEOUT, UnixStream::connect(&sock_path))
         .await
+        .map_err(|_| OagsError::LiveAuthorityUnavailable(sock_path.clone()))?
         .map_err(|_| OagsError::LiveAuthorityUnavailable(sock_path.clone()))?;
 
     let req = serde_json::to_string(&LiveAuthorityRpcRequest {
@@ -363,12 +465,15 @@ pub async fn decide_live_grant_over_socket(
         grant_id: Some(grant_id),
         approve: Some(approve),
     })?;
-    stream.write_all(format!("{req}\n").as_bytes()).await?;
-    stream.flush().await?;
+    tokio::time::timeout(
+        SOCKET_IO_TIMEOUT,
+        stream.write_all(format!("{req}\n").as_bytes()),
+    )
+    .await
+    .map_err(|_| OagsError::AuthorityRejected("socket write timed out".into()))??;
+    let _ = stream.shutdown().await;
 
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line).await?;
+    let line = read_bounded_socket_line(stream).await?;
     let resp: LiveAuthorityDecideResponse = serde_json::from_str(&line)?;
     if !resp.ok {
         return Err(OagsError::AuthorityRejected(
@@ -382,6 +487,21 @@ pub async fn decide_live_grant_over_socket(
     let manifest = resp.evidence_manifest.ok_or_else(|| {
         OagsError::AuthorityRejected("missing evidence_manifest in authority response".into())
     })?;
+
+    // Strictly verify the signed receipt against the enrolled live key AND the requested parameters.
+    verify_evidence_manifest(&manifest, &live_vk)?;
+    let expected_decision = if approve { "approved" } else { "denied" };
+    if grant.grant_id != grant_id
+        || grant.is_fixture
+        || manifest.payload.grant_id != grant_id
+        || manifest.payload.decision != expected_decision
+        || manifest.payload.is_fixture
+    {
+        return Err(OagsError::EvidenceVerification(
+            "authority receipt does not match requested live grant_id/decision".into(),
+        ));
+    }
+
     Ok((grant, manifest))
 }
 
@@ -410,7 +530,7 @@ pub fn sign_evidence_manifest(
 }
 
 /// Verifies an Ed25519 evidence manifest strictly against an **independently obtained**
-/// `expected_verifying_key` using `verify_strict` (never trusting the record's self-declared key).
+/// `expected_verifying_key` using `verify_strict`.
 pub fn verify_evidence_manifest(
     manifest: &EvidenceManifest,
     expected_verifying_key: &VerifyingKey,
@@ -452,6 +572,7 @@ pub fn verify_evidence_manifest(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+    use tokio::net::UnixListener;
 
     #[tokio::test]
     async fn live_approval_fails_closed_when_task_runtime_socket_unavailable() {
@@ -464,12 +585,76 @@ mod tests {
         assert!(matches!(err, OagsError::LiveAuthorityUnavailable(_)));
     }
 
+    #[tokio::test]
+    async fn live_approval_verifies_signed_receipt_against_enrolled_key_and_rejects_forged() {
+        let tmp = tempdir().unwrap();
+        let paths = RuntimePaths::from_root(tmp.path().join("rt")).unwrap();
+        let sock_path = paths.oags_socket("task-runtime");
+
+        let enrolled_key = SigningKey::generate(&mut OsRng);
+        let rogue_key = SigningKey::generate(&mut OsRng);
+        fs::write(
+            live_authority_pubkey_path(&paths),
+            hex::encode(enrolled_key.verifying_key().to_bytes()),
+        )
+        .unwrap();
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Spawn a mock authority that signs with a ROGUE key -> client MUST reject.
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let _ = conn.read_to_end(&mut req_buf).await;
+            let manifest = sign_evidence_manifest(
+                &rogue_key,
+                EvidencePayloadV1 {
+                    schema_version: 1,
+                    task_id: "t1".into(),
+                    grant_id: "gr-live-1".into(),
+                    capability: "fs:read".into(),
+                    resource_scope: "x".into(),
+                    decision: "approved".into(),
+                    is_fixture: false,
+                    nonce: None,
+                    timestamp: "2026-12-08T00:00:00Z".into(),
+                },
+            )
+            .unwrap();
+            let resp = serde_json::json!({
+                "ok": true,
+                "error": null,
+                "grant": {
+                    "grant_id": "gr-live-1",
+                    "task_id": "t1",
+                    "capability": "fs:read",
+                    "resource_scope": "x",
+                    "status": "approved",
+                    "is_fixture": false,
+                    "cli_command": "mpl approve gr-live-1",
+                    "created_at": "2026-12-08T00:00:00Z"
+                },
+                "evidence_manifest": manifest
+            });
+            conn.write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let err = decide_live_grant_over_socket(&paths, "gr-live-1", true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OagsError::EvidenceVerification(_)));
+        server.await.unwrap();
+    }
+
     #[test]
     fn fixture_decision_enforces_pending_state_and_independent_key_verification() {
         let tmp = tempdir().unwrap();
         let paths = RuntimePaths::from_root(tmp.path().join("rt")).unwrap();
 
-        let (grant, manifest, authority_vk) = decide_fixture_grant(
+        let (grant, manifest) = decide_fixture_grant(
             &paths,
             "gr-oags-001",
             true,
@@ -481,17 +666,17 @@ mod tests {
             manifest.payload.nonce.as_deref(),
             Some("academy-nonce-12345")
         );
-        verify_evidence_manifest(&manifest, &authority_vk).expect("enrolled key must verify");
 
-        // An independent/rogue key must be rejected even if signature is self-consistent.
+        let enrolled_vk =
+            load_enrolled_verifying_key(&fixture_authority_pubkey_path(&paths)).unwrap();
+        verify_evidence_manifest(&manifest, &enrolled_vk).expect("enrolled key must verify");
+
         let rogue_key = SigningKey::generate(&mut OsRng);
         assert!(verify_evidence_manifest(&manifest, &rogue_key.verifying_key()).is_err());
 
-        // Re-deciding an already decided grant must fail.
         let dup = decide_fixture_grant(&paths, "gr-oags-001", false, None).unwrap_err();
         assert!(matches!(dup, OagsError::GrantAlreadyDecided(_)));
 
-        // Live OAGS evidence log must remain untouched by fixture operations.
         assert!(!paths.oags_evidence_log().exists());
     }
 }

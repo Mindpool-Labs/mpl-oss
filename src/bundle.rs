@@ -85,6 +85,37 @@ fn validate_safe_archive_rel_path(path: &Path) -> Result<String, BundleError> {
     Ok(normalized.join("/"))
 }
 
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+    bytes_read: u64,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes_read: 0,
+        }
+    }
+
+    fn finish(self) -> (u64, String) {
+        (self.bytes_read, hex::encode(self.hasher.finalize()))
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        }
+        Ok(n)
+    }
+}
+
 struct TempPathCleanup(Option<PathBuf>);
 impl Drop for TempPathCleanup {
     fn drop(&mut self) {
@@ -211,7 +242,7 @@ pub fn export_bundle(
                 .find(|p| p.pack_id == entry.pack_id)
                 .ok_or_else(|| BundleError::Rejected(format!("unknown pack: {}", entry.pack_id)))?;
             let src = cached_artifact_path(paths, pack);
-            let mut f = OpenOptions::new()
+            let f = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&src)?;
@@ -222,30 +253,20 @@ pub fn export_bundle(
                     entry.pack_id
                 )));
             }
-            // Stream-verify SHA-256 on the open handle, then rewind and stream into tar.
-            let mut hasher = Sha256::new();
-            let mut buf = [0u8; 64 * 1024];
-            let mut read_total = 0u64;
-            loop {
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-                read_total += n as u64;
-            }
-            if read_total != entry.byte_length || hex::encode(hasher.finalize()) != entry.sha256 {
-                return Err(BundleError::Rejected(format!(
-                    "cached artifact for {} failed SHA-256 check before export",
-                    entry.pack_id
-                )));
-            }
-            f.seek(SeekFrom::Start(0))?;
+            // Hash and count the exact bytes streamed into the archive (zero second-read TOCTOU).
+            let mut reader = HashingReader::new(f);
             let mut h = tar::Header::new_gnu();
             h.set_size(entry.byte_length);
             h.set_mode(0o600);
             h.set_cksum();
-            tar.append_data(&mut h, &entry.archive_path, &mut f)?;
+            tar.append_data(&mut h, &entry.archive_path, &mut reader)?;
+            let (streamed_bytes, streamed_sha) = reader.finish();
+            if streamed_bytes != entry.byte_length || streamed_sha != entry.sha256 {
+                return Err(BundleError::Rejected(format!(
+                    "cached artifact for {} failed streaming SHA-256 verification",
+                    entry.pack_id
+                )));
+            }
         }
     }
 
