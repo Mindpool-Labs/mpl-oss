@@ -14,6 +14,11 @@ Mindpool's Sovereign AI infrastructure locally on hardware you own.
 - **Pillar 02 — Open Agent Governance (OAGS, `--profile oags`):**
   `task-runtime` (`v0.2.1`) running in a separate `0o700` state directory with its own `0o600`
   Unix socket, CLI approvals (`mpl approve`), and Ed25519 evidence verification.
+- **Attested Inference Boundary (`--profile ballast` / `mpl ballast`):**
+  `ballast` (`v0.4.0`, Apache-2.0) wraps unmodified `vLLM`, `SGLang`, `MLX`, and `llama.cpp`
+  backends over `0o600` Unix sockets in an isolated `0o700` state directory — enforcing 3
+  fail-closed assurance tiers (`sovereign-local`, `confidential-cpu`, `confidential-gpu`),
+  RFC 9180 HPKE encryption, content-free OIPS locality signals, and Ed25519 OAGS receipts.
 - **Low-RAM / WSL2 Mode (`--fixtures-only`):**
   Run Pillar 01 demos, Pillar 02 governance flows, and `mpl studio` using bundled synthetic
   fixtures without downloading 4–8 GiB GGUF weights.
@@ -27,7 +32,11 @@ mpl models list
 # Pull a release-pinned GGUF pack with exact commit SHA and SHA-256 verification
 mpl pull keel-sql-warehouse-v1
 
-# Run a local Pillar 01 + Pillar 02 fixture demo (works on 8 GB laptops & WSL2)
+# Inspect Ballast v0.4.0 attested inference plane status & SHA-256-pinned serve plan
+mpl ballast status --fixtures-only
+mpl ballast plan keel-sql-warehouse-v1 --backend llama-cpp --fixtures-only
+
+# Run a local Pillar 01 + Pillar 02 + Ballast fixture demo (works on 8 GB laptops & WSL2)
 mpl demo --fixtures-only
 
 # Launch the hardened loopback-only Studio (127.0.0.1)

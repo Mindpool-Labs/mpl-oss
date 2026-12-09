@@ -14,6 +14,7 @@ use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
 use crate::academy::execute_local_lab_checks;
+use crate::ballast::profile_status as ballast_status;
 use crate::fips::run_fips_check;
 use crate::oags::{
     decide_fixture_grant, list_fixture_grants_readonly, list_live_grants_over_socket, OagsError,
@@ -279,6 +280,7 @@ async fn api_status(State(state): State<StudioState>, headers: HeaderMap) -> Res
             "fixtures_only": state.fixtures_only,
             "oips_state_dir": state.paths.oips_state_dir,
             "oags_state_dir": state.paths.oags_state_dir,
+            "ballast_state_dir": state.paths.ballast_state_dir,
             "live_approvals_mode": if state.fixtures_only { "demo_fixture" } else { "cli_only_read_only" }
         }))
         .into_response(),
@@ -425,6 +427,13 @@ async fn api_fips(State(state): State<StudioState>, headers: HeaderMap) -> Respo
     with_security_headers(Json(run_fips_check()).into_response())
 }
 
+async fn api_ballast(State(state): State<StudioState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_protected_get(&headers, &state) {
+        return resp;
+    }
+    with_security_headers(Json(ballast_status(&state.paths, state.fixtures_only)).into_response())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LabPreviewRequest {
@@ -465,6 +474,7 @@ pub fn build_studio_router(state: StudioState) -> Router {
         .route("/api/oags/grants", get(api_oags_grants))
         .route("/api/oags/fixture-decide", post(api_oags_fixture_decide))
         .route("/api/fips", get(api_fips))
+        .route("/api/ballast", get(api_ballast))
         .route("/api/labs/preview", post(api_labs_preview))
         .with_state(state)
 }

@@ -8,9 +8,11 @@ Studio (`mpl studio`) for running Mindpool's Sovereign AI infrastructure locally
 - **Release-pinned trust root:** `manifests/catalog.json` and `manifests/components.lock` are
   verified against compiled-in SHA-256 digests (`src/trust.rs`). Whenever a manifest is updated,
   update its pinned digest in `src/trust.rs` and run `cargo test`.
-- **Two-Pillar separation:** Pillar 01 (`oips`: Bowline, Tack, Keel, `llama-server`) and Pillar 02
-  (`oags`: Task Runtime) always use separate `0o700` state directories, separate `0o600` Unix
-  sockets, and separate evidence logs.
+- **Two-Pillar + Attested Inference separation:** Pillar 01 (`oips`: Bowline, Tack, Keel,
+  `llama-server`), Pillar 02 (`oags`: Task Runtime), and the `ballast` (`v0.4.0`) attested
+  inference boundary always use separate `0o700` state directories, separate `0o600` Unix
+  sockets, and separate evidence logs. Never fabricate or silently downgrade Ballast assurance
+  tiers (`sovereign-local`, `confidential-cpu`, `confidential-gpu`).
 - **No unsafe code:** `#![forbid(unsafe_code)]`.
 - **Loopback-only Studio:** `mpl studio` binds strictly to `127.0.0.1`, requires exact `Host` and
   `Origin`, uses a single-use 60s launch nonce exchanged for an in-memory bearer token, and keeps

@@ -13,7 +13,7 @@ pub const PINNED_CATALOG_SHA256: &str =
 
 /// Release-pinned SHA-256 digest of `manifests/components.lock` (anti-rollback trust root).
 pub const PINNED_COMPONENTS_LOCK_SHA256: &str =
-    "82c932f577d5e29e21816fa4c934c84bd6db89f920bab6adff23f816f239fea9";
+    "8bc7fcf1f594d54061275ab40f788f783fe21e1be36a4dc1015671b50d0b75a5";
 
 /// Hard upper bounds on GGUF header metadata to prevent hostile allocation DoS.
 pub const MAX_GGUF_TENSORS: u64 = 16_384;
@@ -38,6 +38,7 @@ pub enum TrustError {
 pub enum Pillar {
     Oips,
     Oags,
+    Inference,
     Crypto,
 }
 
@@ -298,6 +299,10 @@ mod tests {
         let lock = load_pinned_components_lock().expect("pinned lock must load");
         assert!(lock.components.iter().any(|c| c.id == "bowline"));
         assert!(lock.components.iter().any(|c| c.id == "task-runtime"));
+        assert!(lock
+            .components
+            .iter()
+            .any(|c| c.id == "ballast" && c.version == "v0.4.0" && c.pillar == Pillar::Inference));
     }
 
     #[test]

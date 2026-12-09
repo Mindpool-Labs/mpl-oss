@@ -23,7 +23,7 @@ pub enum RuntimeDirError {
 }
 
 /// Manages strictly isolated `0o700` state directories for Pillar 01 (`oips`),
-/// Pillar 02 (`oags`), model cache, and staging.
+/// Pillar 02 (`oags`), Ballast attested inference (`ballast`), model cache, and staging.
 #[derive(Debug, Clone)]
 pub struct RuntimePaths {
     pub root: PathBuf,
@@ -33,6 +33,8 @@ pub struct RuntimePaths {
     pub oips_state_dir: PathBuf,
     pub oags_state_dir: PathBuf,
     pub oags_fixtures_dir: PathBuf,
+    pub ballast_state_dir: PathBuf,
+    pub ballast_fixtures_dir: PathBuf,
 }
 
 impl RuntimePaths {
@@ -49,6 +51,8 @@ impl RuntimePaths {
         let oips_state_dir = root.join("oips");
         let oags_state_dir = root.join("oags");
         let oags_fixtures_dir = root.join("oags-fixtures");
+        let ballast_state_dir = root.join("ballast");
+        let ballast_fixtures_dir = root.join("ballast-fixtures");
 
         ensure_private_dir(&cache_dir)?;
         ensure_private_dir(&fixtures_cache_dir)?;
@@ -56,6 +60,8 @@ impl RuntimePaths {
         ensure_private_dir(&oips_state_dir)?;
         ensure_private_dir(&oags_state_dir)?;
         ensure_private_dir(&oags_fixtures_dir)?;
+        ensure_private_dir(&ballast_state_dir)?;
+        ensure_private_dir(&ballast_fixtures_dir)?;
 
         Ok(Self {
             root,
@@ -65,6 +71,8 @@ impl RuntimePaths {
             oips_state_dir,
             oags_state_dir,
             oags_fixtures_dir,
+            ballast_state_dir,
+            ballast_fixtures_dir,
         })
     }
 
@@ -82,6 +90,28 @@ impl RuntimePaths {
 
     pub fn oags_evidence_log(&self) -> PathBuf {
         self.oags_state_dir.join("oags-evidence.jsonl")
+    }
+
+    pub fn ballast_socket(&self, service: &str) -> PathBuf {
+        self.ballast_state_dir.join(format!("{service}.sock"))
+    }
+
+    pub fn ballast_socket_for_mode(&self, service: &str, fixtures_only: bool) -> PathBuf {
+        let base = if fixtures_only {
+            &self.ballast_fixtures_dir
+        } else {
+            &self.ballast_state_dir
+        };
+        base.join(format!("{service}.sock"))
+    }
+
+    pub fn ballast_receipts_log(&self, fixtures_only: bool) -> PathBuf {
+        let base = if fixtures_only {
+            &self.ballast_fixtures_dir
+        } else {
+            &self.ballast_state_dir
+        };
+        base.join("ballast-receipts.jsonl")
     }
 }
 
@@ -165,8 +195,14 @@ mod tests {
         let paths = RuntimePaths::from_root(tmp.path().join("mpl-rt")).unwrap();
 
         assert_ne!(paths.oips_state_dir, paths.oags_state_dir);
+        assert_ne!(paths.oips_state_dir, paths.ballast_state_dir);
+        assert_ne!(paths.oags_state_dir, paths.ballast_state_dir);
         assert_ne!(paths.oips_evidence_log(), paths.oags_evidence_log());
         assert_ne!(paths.oips_socket("service"), paths.oags_socket("service"));
+        assert_ne!(
+            paths.oips_socket("service"),
+            paths.ballast_socket("service")
+        );
 
         for dir in [
             &paths.root,
@@ -174,6 +210,8 @@ mod tests {
             &paths.staging_dir,
             &paths.oips_state_dir,
             &paths.oags_state_dir,
+            &paths.ballast_state_dir,
+            &paths.ballast_fixtures_dir,
         ] {
             let mode = fs::metadata(dir).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "dir {} must be 0o700", dir.display());

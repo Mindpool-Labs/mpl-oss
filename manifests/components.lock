@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "lock_version": "1.0.0",
+  "lock_version": "1.1.0",
   "components": [
     {
       "id": "bowline",
@@ -35,6 +35,14 @@
       "role": "Local authority, scoped grants, CLI approvals, and Ed25519 evidence chains"
     },
     {
+      "id": "ballast",
+      "pillar": "inference",
+      "repo": "https://github.com/Mindpool-Labs/ballast",
+      "version": "v0.4.0",
+      "license": "Apache-2.0",
+      "role": "Attested, zero-content-logging Rust inference boundary for vLLM, SGLang, MLX, and llama.cpp"
+    },
+    {
       "id": "mindpool-fips",
       "pillar": "crypto",
       "repo": "https://github.com/Mindpool-Labs/mindpool-fips",
@@ -48,7 +56,7 @@
       "repo": "https://github.com/ggml-org/llama.cpp",
       "version": "b4900",
       "license": "MIT",
-      "role": "Local GGUF inference server bound to 0o600 Unix socket"
+      "role": "Local GGUF inference backend wrapped behind Ballast over 0o600 Unix socket"
     }
   ]
 }

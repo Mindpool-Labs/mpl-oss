@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod academy;
+pub mod ballast;
 pub mod bundle;
 pub mod fips;
 pub mod models;

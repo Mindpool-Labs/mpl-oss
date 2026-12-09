@@ -8,6 +8,10 @@ use mpl_oss::academy::{
     delete_token_from_keychain, execute_local_lab_checks, run_device_login,
     submit_lab_verification, DEFAULT_ACADEMY_BASE_URL,
 };
+use mpl_oss::ballast::{
+    generate_serve_plan, profile_status as ballast_status, run_ballast_fixture_demo, AssuranceTier,
+    BallastBackend,
+};
 use mpl_oss::bundle::{export_bundle, import_bundle};
 use mpl_oss::fips::run_fips_check;
 use mpl_oss::models::{discover_unpinned_hf_repos, pull_pack};
@@ -34,7 +38,44 @@ struct Cli {
 enum Profile {
     Oips,
     Oags,
+    Ballast,
     Full,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliBallastBackend {
+    LlamaCpp,
+    Mlx,
+    Vllm,
+    Sglang,
+}
+
+impl From<CliBallastBackend> for BallastBackend {
+    fn from(b: CliBallastBackend) -> Self {
+        match b {
+            CliBallastBackend::LlamaCpp => Self::LlamaCpp,
+            CliBallastBackend::Mlx => Self::Mlx,
+            CliBallastBackend::Vllm => Self::Vllm,
+            CliBallastBackend::Sglang => Self::Sglang,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliAssuranceTier {
+    SovereignLocal,
+    ConfidentialCpu,
+    ConfidentialGpu,
+}
+
+impl From<CliAssuranceTier> for AssuranceTier {
+    fn from(t: CliAssuranceTier) -> Self {
+        match t {
+            CliAssuranceTier::SovereignLocal => Self::SovereignLocal,
+            CliAssuranceTier::ConfidentialCpu => Self::ConfidentialCpu,
+            CliAssuranceTier::ConfidentialGpu => Self::ConfidentialGpu,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -73,6 +114,11 @@ enum Commands {
     },
     /// Report local mindpool-fips build & cryptographic readiness
     FipsCheck,
+    /// Inspect Ballast v0.4.0 attested inference plane status and fail-closed serve plans
+    Ballast {
+        #[command(subcommand)]
+        action: BallastAction,
+    },
     /// Authenticate with academy.mindpool.io via OAuth 2.0 Device Flow (OS keychain)
     Auth {
         #[command(subcommand)]
@@ -115,6 +161,25 @@ enum BundleAction {
         bundle: PathBuf,
         #[arg(long)]
         allow_fixtures: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BallastAction {
+    /// Inspect Ballast v0.4.0 binary, 0o600 UDS, and hardware TEE assurance readiness
+    Status {
+        #[arg(long)]
+        fixtures_only: bool,
+    },
+    /// Generate a fail-closed, SHA-256-pinned `ballast serve` invocation plan for a catalog pack
+    Plan {
+        pack_id: String,
+        #[arg(long, value_enum, default_value = "llama-cpp")]
+        backend: CliBallastBackend,
+        #[arg(long, value_enum, default_value = "sovereign-local")]
+        tier: CliAssuranceTier,
+        #[arg(long)]
+        fixtures_only: bool,
     },
 }
 
@@ -235,10 +300,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "components_lock_version": lock.lock_version,
                     "oags": oags_status(&paths, fixtures_only),
                 }),
+                Profile::Ballast => serde_json::json!({
+                    "components_lock_version": lock.lock_version,
+                    "ballast": ballast_status(&paths, fixtures_only),
+                }),
                 Profile::Full => serde_json::json!({
                     "components_lock_version": lock.lock_version,
                     "oips": oips_status(&paths, fixtures_only),
                     "oags": oags_status(&paths, fixtures_only),
+                    "ballast": ballast_status(&paths, fixtures_only),
                 }),
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
@@ -246,6 +316,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Demo { fixtures_only } => {
             let oips_res = run_oips_demo(&catalog, &paths, fixtures_only)?;
             if fixtures_only {
+                let primary_pack = catalog
+                    .packs
+                    .first()
+                    .ok_or("release-pinned catalog contains no packs")?;
+                let ballast_demo = run_ballast_fixture_demo(primary_pack, &paths)?;
                 let (grant, manifest) = decide_fixture_grant(&paths, "gr-oags-001", true, None)?;
                 println!(
                     "{}",
@@ -253,6 +328,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         "fixtures_only": true,
                         "oips_cases_evaluated": oips_res.len(),
                         "oips_results": oips_res,
+                        "ballast_fixture_demo": ballast_demo,
                         "oags_fixture_grant": grant,
                         "oags_evidence_manifest": manifest,
                     }))?
@@ -264,6 +340,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         "fixtures_only": false,
                         "oips_cases_evaluated": oips_res.len(),
                         "oips_results": oips_res,
+                        "ballast_live_status": "unavailable (run `mpl ballast plan <pack-id>` and live `ballast serve`, or pass --fixtures-only for synthetic fixture demo)",
                         "oags_note": "Live OAGS approvals require `mpl approve <grant-id>` against the running task-runtime 0o600 Unix socket (or pass --fixtures-only)."
                     }))?
                 );
@@ -301,6 +378,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let report = run_fips_check();
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Commands::Ballast { action } => match action {
+            BallastAction::Status { fixtures_only } => {
+                let report = ballast_status(&paths, fixtures_only);
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            BallastAction::Plan {
+                pack_id,
+                backend,
+                tier,
+                fixtures_only,
+            } => {
+                let plan = generate_serve_plan(
+                    &catalog,
+                    &paths,
+                    &pack_id,
+                    backend.into(),
+                    tier.into(),
+                    fixtures_only,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            }
+        },
         Commands::Auth { action } => match action {
             AuthAction::Login { academy_url } => {
                 run_device_login(&academy_url).await?;

@@ -163,6 +163,22 @@
     }
   }
 
+  function renderBallast(ballast) {
+    const card = document.getElementById("ballast-card");
+    if (!card) return;
+    clearEl(card);
+    const h3 = document.createElement("h3");
+    h3.textContent = `Ballast ${ballast.pinned_version} · default=${ballast.configured_default_tier} (verified_tee=${ballast.observed_runtime.verified_hardware_tee})`;
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = `Expected capabilities: wraps ${ballast.expected_capabilities.supported_backends.join(", ")} over 0o600 UDS · ${ballast.expected_capabilities.hpke_suite}`;
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    const binStatus = ballast.observed_runtime.ballast_binary_path || "not installed at trusted path";
+    meta.textContent = `binary=${binStatus} · configfs_tsm=${ballast.observed_runtime.linux_configfs_tsm_available} · zero_content_logging=${ballast.expected_capabilities.zero_content_logging} · oags_ed25519=${ballast.expected_capabilities.oags_receipts_ed25519}`;
+    card.append(h3, p, meta);
+  }
+
   function renderFips(fips) {
     const card = document.getElementById("fips-card");
     clearEl(card);
@@ -173,7 +189,7 @@
     p.textContent = fips.disclaimer;
     const meta = document.createElement("div");
     meta.className = "meta";
-    meta.textContent = `go=${fips.go_toolchain_available} · cmake=${fips.cmake_available} · fips_compiled=${fips.fips_feature_compiled}`;
+    meta.textContent = `go=${fips.go_toolchain_available} · cmake=${fips.cmake_available} · mode=${fips.cli_fips_mode}`;
     card.append(h3, p, meta);
   }
 
@@ -215,11 +231,13 @@
     fixturesOnly = Boolean(status.fixtures_only);
     setStatus(fixturesOnly ? "Connected · Demo Fixture Mode" : "Connected · Live Local Runtime");
 
-    const [catalog, fips] = await Promise.all([
+    const [catalog, ballast, fips] = await Promise.all([
       apiFetch("/api/catalog"),
+      apiFetch("/api/ballast"),
       apiFetch("/api/fips")
     ]);
     renderCatalog(catalog);
+    renderBallast(ballast);
     renderFips(fips);
     await refreshGrants();
   }
