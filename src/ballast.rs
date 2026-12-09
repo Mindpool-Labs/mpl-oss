@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use crate::runtime_dir::RuntimePaths;
 use crate::trust::{sha256_hex, CapabilityPack, Catalog};
 
-pub const PINNED_BALLAST_VERSION: &str = "v0.5.0";
+pub const PINNED_BALLAST_VERSION: &str = "v0.6.0";
 pub const RECEIPT_SCHEMA_V1: &str = "oags.inference-receipt.v1";
 pub const BALLAST_GRANT_SCHEMA_V1: &str = "oags.inference-grant.v1";
 pub const BALLAST_GRANT_DOMAIN: &[u8] = b"ballast:oags:inference-grant:v1\0";
@@ -61,6 +61,8 @@ pub enum BallastError {
     BinaryNotInstalled,
     #[error("ballast verify-ledger failed: {0}")]
     LedgerVerificationFailed(String),
+    #[error("ballast install failed: {0}")]
+    InstallFailed(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -288,6 +290,67 @@ impl OsFileLockGuard {
     }
 }
 
+const TRUSTED_OPENSSL_PATHS: &[&str] = &[
+    "/usr/bin/openssl",
+    "/opt/homebrew/bin/openssl",
+    "/usr/local/bin/openssl",
+];
+
+/// Release-pinned SHA-256 digests for Ballast `v0.6.0` binaries (updated per release).
+/// When installing the default pinned version without `--expected-sha256`, the installer
+/// verifies the downloaded tarball strictly against these compiled-in digests rather than
+/// trusting an unpinned remote `SHA256SUMS` file.
+pub fn pinned_release_tarball_sha256(target: &str) -> Option<&'static str> {
+    match target {
+        "aarch64-apple-darwin" => Some(PINNED_BALLAST_SHA256_DARWIN_ARM64),
+        "x86_64-unknown-linux-gnu" => Some(PINNED_BALLAST_SHA256_LINUX_X86_64),
+        "x86_64-unknown-linux-gnu-fips" => Some(PINNED_BALLAST_SHA256_LINUX_X86_64_FIPS),
+        "aarch64-unknown-linux-gnu" => Some(PINNED_BALLAST_SHA256_LINUX_AARCH64),
+        _ => None,
+    }
+}
+
+const PINNED_BALLAST_SHA256_DARWIN_ARM64: &str =
+    "fb730fc445b043ac352dce8e8921c82e9f439b24af3dcb6b98f352b4e1ab6ee6";
+const PINNED_BALLAST_SHA256_LINUX_X86_64: &str =
+    "2b2f0f5c55c5bea2b0dba39d4fc9c6926a9df820541fa5df00d13242e2933b99";
+const PINNED_BALLAST_SHA256_LINUX_X86_64_FIPS: &str =
+    "a687fd01ae2d5db8e3f617e1fd3bfced013932ca490e55d9109ec6c27e26f52a";
+const PINNED_BALLAST_SHA256_LINUX_AARCH64: &str =
+    "c55333a508e86f70af72f5f67bf85d7c659d3b20f1bd569aae80127a620b56b4";
+
+const MAX_RELEASE_TARBALL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 64;
+const MAX_EXTRACTED_BINARY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Output of `mpl ballast init-local`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BallastLocalInitReport {
+    pub pinned_version: String,
+    pub fixtures_only: bool,
+    pub state_dir: PathBuf,
+    pub metrics_token_path: PathBuf,
+    pub metrics_token_created: bool,
+    pub oags_issuer_id: String,
+    pub oags_issuer_pubkey_base64: String,
+    pub tls_cert_path: PathBuf,
+    pub tls_key_path: PathBuf,
+    pub tls_ready: bool,
+    pub note: String,
+}
+
+/// Output of `mpl ballast install`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BallastInstallReport {
+    pub version: String,
+    pub target: String,
+    pub asset_name: String,
+    pub tarball_sha256: String,
+    pub installed_binaries: Vec<PathBuf>,
+    pub cosign_verify_hint: String,
+}
+
 /// Side-effect-free lookup of fixed trusted installation paths (never invokes inherited PATH).
 fn trusted_binary_path(candidates: &[&str]) -> Option<PathBuf> {
     candidates.iter().find_map(|p| {
@@ -424,8 +487,8 @@ pub fn profile_status(paths: &RuntimePaths, fixtures_only: bool) -> BallastProfi
     let gpu_sock = paths.ballast_socket_for_mode("gpu-attest", fixtures_only);
     socket_inspections.insert("gpu-attest".to_string(), inspect_private_socket(&gpu_sock));
 
-    let ballast_bin = trusted_binary_path(TRUSTED_BALLAST_BIN_PATHS);
-    let gpu_collector = trusted_binary_path(TRUSTED_GPU_COLLECTOR_PATHS);
+    let ballast_bin = resolve_ballast_binary(paths);
+    let gpu_collector = resolve_gpu_collector_binary(paths);
     let configfs_tsm = linux_configfs_tsm_available();
     let observed_ledgers = discover_receipt_ledgers(&state_dir);
     let metrics_token_present = is_private_regular_file(&state_dir.join("ballast-metrics.token"));
@@ -497,7 +560,7 @@ pub fn generate_serve_plan_with_options(
         .find(|p| p.pack_id == pack_id)
         .ok_or_else(|| BallastError::UnknownPack(pack_id.to_string()))?;
 
-    let gpu_collector_path = trusted_binary_path(TRUSTED_GPU_COLLECTOR_PATHS);
+    let gpu_collector_path = resolve_gpu_collector_binary(paths);
     let verified_hardware_tee = validate_requested_tier(
         tier,
         linux_configfs_tsm_available(),
@@ -525,7 +588,7 @@ pub fn generate_serve_plan_with_options(
         ensure_socket_absent_or_private(&gpu_sock)?;
     }
 
-    let ballast_bin = trusted_binary_path(TRUSTED_BALLAST_BIN_PATHS).filter(|p| p.is_absolute());
+    let ballast_bin = resolve_ballast_binary(paths).filter(|p| p.is_absolute());
     let executable_resolved = ballast_bin.is_some();
 
     let hpke_required = tier != AssuranceTier::SovereignLocal;
@@ -625,7 +688,7 @@ pub fn generate_serve_plan_with_options(
         fips_required,
         argv,
         serve_flags,
-        disclaimer: "Install and Cosign/SLSA-verify Ballast v0.5.0 before execution; supply --tls-cert, --tls-key, --oags-issuer-id, and --oags-issuer-pubkey (or mint a local grant with `mpl ballast issue-grant`) for live serving. Verify durable ledgers with `mpl ballast verify-ledger`. verified_hardware_tee stays 'unverified' until live attestation succeeds against PKI/CRL/TeePolicy.".to_string(),
+        disclaimer: "Install and Cosign/SLSA-verify Ballast v0.6.0 (`mpl ballast install`) and bootstrap local credentials (`mpl ballast init-local`) before execution; mint local grants with `mpl ballast issue-grant` and verify durable ledgers with `mpl ballast verify-ledger`. verified_hardware_tee stays 'unverified' until live attestation succeeds against PKI/CRL/TeePolicy.".to_string(),
     })
 }
 
@@ -1246,12 +1309,13 @@ pub fn issue_ballast_oags_grant(
 /// Delegates full JSONL receipt ledger verification to the trusted installed `ballast` binary
 /// (`ballast verify-ledger`) with a cleared environment and zero `PATH` lookup.
 pub fn run_ballast_verify_ledger(
+    paths: &RuntimePaths,
     ledger: &Path,
     pubkey: &str,
     expected_min_seq: Option<u64>,
     expected_head_sha256: Option<&str>,
 ) -> Result<serde_json::Value, BallastError> {
-    let bin = trusted_binary_path(TRUSTED_BALLAST_BIN_PATHS)
+    let bin = resolve_ballast_binary(paths)
         .filter(|p| p.is_absolute())
         .ok_or(BallastError::BinaryNotInstalled)?;
     let meta = fs::symlink_metadata(ledger)?;
@@ -1301,6 +1365,500 @@ pub fn run_ballast_verify_ledger(
     }
     let summary: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     Ok(summary)
+}
+
+fn resolve_managed_or_system_bin(
+    paths: &RuntimePaths,
+    bin_name: &str,
+    system_candidates: &[&str],
+) -> Option<PathBuf> {
+    let managed = paths.root.join("bin").join(bin_name);
+    if let Ok(meta) = fs::symlink_metadata(&managed) {
+        if !meta.file_type().is_symlink()
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111 != 0)
+        {
+            return Some(managed);
+        }
+    }
+    trusted_binary_path(system_candidates)
+}
+
+fn resolve_ballast_binary(paths: &RuntimePaths) -> Option<PathBuf> {
+    resolve_managed_or_system_bin(paths, "ballast", TRUSTED_BALLAST_BIN_PATHS)
+}
+
+fn resolve_gpu_collector_binary(paths: &RuntimePaths) -> Option<PathBuf> {
+    resolve_managed_or_system_bin(paths, "ballast-gpu-collector", TRUSTED_GPU_COLLECTOR_PATHS)
+}
+
+/// Bootstraps local `sovereign-local` credentials inside the isolated `0o700` state directory:
+/// - `0o600` 64-hex-char operator metrics bearer token (`ballast-metrics.token`)
+/// - Pillar 02 OAGS Ed25519 issuer keypair (`oags-ballast-issuer.key` / `.pub`)
+/// - Loopback-only self-signed TLS 1.3 cert + `0o600` private key (`ballast-loopback.crt` / `.key`)
+pub fn init_ballast_local(
+    paths: &RuntimePaths,
+    fixtures_only: bool,
+) -> Result<BallastLocalInitReport, BallastError> {
+    let state_dir = if fixtures_only {
+        &paths.ballast_fixtures_dir
+    } else {
+        &paths.ballast_state_dir
+    };
+    let key_dir = if fixtures_only {
+        &paths.ballast_fixtures_dir
+    } else {
+        &paths.oags_state_dir
+    };
+
+    // 1. Ensure 0o600 operator metrics token exists (32 random bytes = 64 hex chars), atomically.
+    let metrics_token_path = state_dir.join("ballast-metrics.token");
+    let metrics_token_created = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&metrics_token_path)
+    {
+        Ok(f) => {
+            let existing = Zeroizing::new(read_bounded_key_hex(&f, "ballast-metrics.token")?);
+            if !is_lower_hex_64(existing.trim()) {
+                return Err(BallastError::InvalidKey(
+                    "existing ballast-metrics.token is malformed (expected 64 lowercase hex chars)"
+                        .to_string(),
+                ));
+            }
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            use rand::RngCore;
+            let mut raw = Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(raw.as_mut());
+            let encoded = Zeroizing::new(hex::encode(raw.as_slice()));
+            let tmp_path =
+                state_dir.join(format!(".ballast-metrics.token.tmp.{}", std::process::id()));
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&tmp_path)?;
+            validate_private_regular_fd(&f, "ballast-metrics.token staging")?;
+            f.write_all(encoded.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp_path, &metrics_token_path)?;
+            true
+        }
+        Err(e) => return Err(BallastError::Io(e)),
+    };
+
+    // 2. Ensure isolated Pillar 02 OAGS issuer Ed25519 keypair exists.
+    let (_sk, vk) = load_or_create_oags_issuer_keypair(key_dir)?;
+    let oags_issuer_id = if fixtures_only {
+        "mpl-oags-fixture-issuer".to_string()
+    } else {
+        "mpl-oags-local-issuer".to_string()
+    };
+    let oags_issuer_pubkey_base64 = encode_base64_standard(&vk.to_bytes());
+
+    // 3. Ensure loopback-only TLS 1.3 cert + 0o600 key exist without ever following symlinks.
+    let tls_cert_path = state_dir.join("ballast-loopback.crt");
+    let tls_key_path = state_dir.join("ballast-loopback.key");
+    for p in [&tls_cert_path, &tls_key_path] {
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(BallastError::InvalidKey(format!(
+                    "refusing non-regular or symlink TLS path: {}",
+                    p.display()
+                )));
+            }
+        }
+    }
+    let mut tls_ready =
+        is_private_regular_file(&tls_key_path) && is_private_regular_file(&tls_cert_path);
+    let mut note = "Local Ballast credentials ready in isolated 0o700 state directory.".to_string();
+
+    if !tls_ready {
+        if let Some(openssl_bin) = trusted_binary_path(TRUSTED_OPENSSL_PATHS) {
+            use std::os::unix::fs::DirBuilderExt;
+            let stage_dir = state_dir.join(format!(".tls-init.{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&stage_dir)?;
+            let stage_key = stage_dir.join("key.pem");
+            let stage_cert = stage_dir.join("cert.pem");
+            let status = std::process::Command::new(&openssl_bin)
+                .env_clear()
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-nodes",
+                    "-days",
+                    "90",
+                    "-subj",
+                    "/CN=localhost",
+                    "-addext",
+                    "subjectAltName=IP:127.0.0.1,DNS:localhost",
+                    "-keyout",
+                ])
+                .arg(&stage_key)
+                .arg("-out")
+                .arg(&stage_cert)
+                .output();
+            match status {
+                Ok(out) if out.status.success() => {
+                    fs::set_permissions(&stage_key, fs::Permissions::from_mode(0o600))?;
+                    fs::set_permissions(&stage_cert, fs::Permissions::from_mode(0o600))?;
+                    fs::rename(&stage_key, &tls_key_path)?;
+                    fs::rename(&stage_cert, &tls_cert_path)?;
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    tls_ready = true;
+                }
+                _ => {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    note = "Metrics token & OAGS issuer ready; openssl self-signed cert generation failed (supply --tls-cert and --tls-key manually).".to_string();
+                }
+            }
+        } else {
+            note = "Metrics token & OAGS issuer ready; trusted openssl binary not found (supply --tls-cert and --tls-key manually).".to_string();
+        }
+    }
+
+    Ok(BallastLocalInitReport {
+        pinned_version: PINNED_BALLAST_VERSION.to_string(),
+        fixtures_only,
+        state_dir: state_dir.to_path_buf(),
+        metrics_token_path,
+        metrics_token_created,
+        oags_issuer_id,
+        oags_issuer_pubkey_base64,
+        tls_cert_path,
+        tls_key_path,
+        tls_ready,
+        note,
+    })
+}
+
+fn is_valid_semver_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('v') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(maj), Some(min), Some(pat), None) => {
+            !maj.is_empty()
+                && !min.is_empty()
+                && !pat.is_empty()
+                && maj.bytes().all(|b| b.is_ascii_digit())
+                && min.bytes().all(|b| b.is_ascii_digit())
+                && pat.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+fn detect_ballast_target(fips: bool) -> Result<&'static str, BallastError> {
+    match (std::env::consts::OS, std::env::consts::ARCH, fips) {
+        ("macos", "aarch64", false) => Ok("aarch64-apple-darwin"),
+        ("macos", _, true) => Err(BallastError::InstallFailed(
+            "pre-built FIPS binaries are published for x86_64-unknown-linux-gnu only".to_string(),
+        )),
+        ("linux", "x86_64", false) => Ok("x86_64-unknown-linux-gnu"),
+        ("linux", "x86_64", true) => Ok("x86_64-unknown-linux-gnu-fips"),
+        ("linux", "aarch64", false) => Ok("aarch64-unknown-linux-gnu"),
+        (os, arch, _) => Err(BallastError::InstallFailed(format!(
+            "no pre-built Ballast release artifact for {os}/{arch} (fips={fips})"
+        ))),
+    }
+}
+
+pub fn parse_sha256sums_entry(sums_text: &str, asset_name: &str) -> Result<String, BallastError> {
+    let mut matched: Option<String> = None;
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(digest), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let normalized = name
+            .strip_prefix('*')
+            .unwrap_or(name)
+            .strip_prefix("./")
+            .unwrap_or(name.strip_prefix('*').unwrap_or(name));
+        if normalized == asset_name && is_lower_hex_64(digest) {
+            if matched.is_some() {
+                return Err(BallastError::InstallFailed(format!(
+                    "SHA256SUMS contains ambiguous duplicate entries for {asset_name}"
+                )));
+            }
+            matched = Some(digest.to_string());
+        }
+    }
+    matched.ok_or_else(|| {
+        BallastError::InstallFailed(format!(
+            "SHA256SUMS does not contain a valid digest for {asset_name}"
+        ))
+    })
+}
+
+pub fn extract_verified_ballast_tarball(
+    tarball_bytes: &[u8],
+    expected_sha256: &str,
+    install_dir: &Path,
+) -> Result<Vec<PathBuf>, BallastError> {
+    if !is_lower_hex_64(expected_sha256) {
+        return Err(BallastError::InvalidArgument(
+            "expected SHA-256 must be 64 lowercase hex characters".to_string(),
+        ));
+    }
+    let actual_sha = sha256_hex(tarball_bytes);
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(
+        actual_sha.as_bytes(),
+        expected_sha256.as_bytes(),
+    )) {
+        return Err(BallastError::InstallFailed(format!(
+            "tarball SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}"
+        )));
+    }
+
+    use std::os::unix::fs::DirBuilderExt;
+    if let Ok(meta) = fs::symlink_metadata(install_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(BallastError::InstallFailed(
+                "install directory must be a regular non-symlink directory".to_string(),
+            ));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(BallastError::InstallFailed(
+                "install directory must have mode 0o700 or stricter".to_string(),
+            ));
+        }
+    } else {
+        fs::DirBuilder::new().mode(0o700).create(install_dir)?;
+    }
+
+    // Stage the full release inside a private 0o700 subdirectory before atomically publishing.
+    let stage_dir = install_dir.join(format!(".ballast-stage.{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&stage_dir)?;
+
+    let extract_res = (|| -> Result<Vec<(String, PathBuf)>, BallastError> {
+        let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(tarball_bytes))
+            .take(MAX_DECOMPRESSED_ARCHIVE_BYTES);
+        let mut archive = tar::Archive::new(decoder);
+        let mut staged: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut entry_count: usize = 0;
+
+        for entry_res in archive.entries()? {
+            entry_count = entry_count.saturating_add(1);
+            if entry_count > MAX_ARCHIVE_ENTRIES {
+                return Err(BallastError::InstallFailed(
+                    "release archive exceeds maximum entry count".to_string(),
+                ));
+            }
+            let mut entry = entry_res?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            if entry.header().size()? > MAX_EXTRACTED_BINARY_BYTES {
+                return Err(BallastError::InstallFailed(
+                    "archive entry exceeds maximum binary size".to_string(),
+                ));
+            }
+            let rel_path = entry.path()?.into_owned();
+            if rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            }) {
+                return Err(BallastError::InstallFailed(
+                    "path traversal rejected in release archive".to_string(),
+                ));
+            }
+            let Some(file_name) = rel_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !matches!(file_name, "ballast" | "ballast-gpu-collector") {
+                continue;
+            }
+            if staged.contains_key(file_name) {
+                return Err(BallastError::InstallFailed(format!(
+                    "duplicate binary entry '{file_name}' in release archive"
+                )));
+            }
+            let stage_path = stage_dir.join(file_name);
+            let mut out_file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o755)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&stage_path)?;
+            std::io::copy(&mut entry, &mut out_file)?;
+            out_file.sync_all()?;
+            staged.insert(file_name.to_string(), stage_path);
+        }
+
+        if !staged.contains_key("ballast") {
+            return Err(BallastError::InstallFailed(
+                "release archive missing required 'ballast' binary".to_string(),
+            ));
+        }
+        Ok(staged.into_iter().collect())
+    })();
+
+    let staged_files = match extract_res {
+        Ok(files) => files,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
+    };
+
+    let mut installed = Vec::with_capacity(staged_files.len());
+    for (file_name, stage_path) in staged_files {
+        let final_path = install_dir.join(&file_name);
+        if let Ok(meta) = fs::symlink_metadata(&final_path) {
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(BallastError::InstallFailed(format!(
+                    "refusing to overwrite symlink at {}",
+                    final_path.display()
+                )));
+            }
+        }
+        fs::rename(&stage_path, &final_path)?;
+        installed.push(final_path);
+    }
+    let _ = fs::remove_dir_all(&stage_dir);
+    Ok(installed)
+}
+
+fn is_allowed_release_host(host: &str) -> bool {
+    matches!(
+        host,
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    )
+}
+
+async fn download_bounded(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BallastError> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| BallastError::InstallFailed(format!("HTTPS fetch failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(BallastError::InstallFailed(format!(
+            "release server returned HTTP {} for {url}",
+            resp.status()
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| BallastError::InstallFailed(format!("download stream error: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BallastError::InstallFailed(format!(
+                "download exceeded {max_bytes}-byte cap"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Downloads and verifies the pinned (or explicitly SHA-256-pinned) Ballast GitHub release
+/// binary into `<mpl_root>/bin` with zero `PATH` mutation.
+pub async fn install_ballast_release(
+    paths: &RuntimePaths,
+    version_override: Option<&str>,
+    expected_sha256_override: Option<&str>,
+    fips: bool,
+) -> Result<BallastInstallReport, BallastError> {
+    let version = version_override.unwrap_or(PINNED_BALLAST_VERSION);
+    if !is_valid_semver_tag(version) {
+        return Err(BallastError::InvalidArgument(
+            "--version must be a strict semver tag like v0.6.0".to_string(),
+        ));
+    }
+    let target = detect_ballast_target(fips)?;
+    let expected_sha = match expected_sha256_override {
+        Some(sha) => {
+            if !is_lower_hex_64(sha) {
+                return Err(BallastError::InvalidArgument(
+                    "--expected-sha256 must be 64 lowercase hex characters".to_string(),
+                ));
+            }
+            sha.to_string()
+        }
+        None => {
+            if version != PINNED_BALLAST_VERSION {
+                return Err(BallastError::InvalidArgument(
+                    "installing a non-pinned --version requires an explicit --expected-sha256 pin"
+                        .to_string(),
+                ));
+            }
+            pinned_release_tarball_sha256(target)
+                .ok_or_else(|| {
+                    BallastError::InstallFailed(format!(
+                        "no compiled-in SHA-256 pin for target {target}; supply --expected-sha256"
+                    ))
+                })?
+                .to_string()
+        }
+    };
+
+    let asset_name = format!("ballast-{version}-{target}.tar.gz");
+    let base_url = format!("https://github.com/Mindpool-Labs/ballast/releases/download/{version}");
+    let asset_url = format!("{base_url}/{asset_name}");
+
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        if attempt.url().scheme() != "https" {
+            return attempt.error("non-HTTPS redirect rejected");
+        }
+        match attempt.url().host_str() {
+            Some(host) if is_allowed_release_host(host) => attempt.follow(),
+            _ => attempt.error("redirect to non-allowlisted release host rejected"),
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(redirect_policy)
+        .user_agent(concat!("mpl-oss/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| BallastError::InstallFailed(format!("TLS client init failed: {e}")))?;
+
+    let tarball_bytes = download_bounded(&client, &asset_url, MAX_RELEASE_TARBALL_BYTES).await?;
+    let install_dir = paths.root.join("bin");
+    let installed_binaries =
+        extract_verified_ballast_tarball(&tarball_bytes, &expected_sha, &install_dir)?;
+
+    Ok(BallastInstallReport {
+        version: version.to_string(),
+        target: target.to_string(),
+        asset_name,
+        tarball_sha256: expected_sha,
+        installed_binaries,
+        cosign_verify_hint: format!(
+            "Optional keyless OIDC check: cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity-regexp '^https://github\\.com/Mindpool-Labs/ballast/' --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS (from {base_url})"
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -1546,5 +2104,33 @@ mod tests {
             .contains(&"--metrics-token-file".to_string()));
         assert!(plan.serve_flags.contains(&"--spawn-bin".to_string()));
         assert!(plan.serve_flags.contains(&fake_bin.display().to_string()));
+    }
+
+    #[test]
+    fn init_ballast_local_creates_private_credentials_and_parse_sha256sums_is_strict() {
+        let tmp = tempdir().unwrap();
+        let paths = RuntimePaths::from_root(tmp.path().to_path_buf()).unwrap();
+        let report = init_ballast_local(&paths, true).unwrap();
+        assert!(report.metrics_token_created);
+        assert!(is_private_regular_file(&report.metrics_token_path));
+        assert_eq!(report.oags_issuer_pubkey_base64.len(), 44);
+
+        // Second run is idempotent and does not recreate the token.
+        let report2 = init_ballast_local(&paths, true).unwrap();
+        assert!(!report2.metrics_token_created);
+        assert_eq!(
+            report.oags_issuer_pubkey_base64,
+            report2.oags_issuer_pubkey_base64
+        );
+
+        let sums = format!(
+            "{}  ballast-v0.6.0-aarch64-apple-darwin.tar.gz\n",
+            "a".repeat(64)
+        );
+        assert_eq!(
+            parse_sha256sums_entry(&sums, "ballast-v0.6.0-aarch64-apple-darwin.tar.gz").unwrap(),
+            "a".repeat(64)
+        );
+        assert!(parse_sha256sums_entry(&sums, "missing.tar.gz").is_err());
     }
 }

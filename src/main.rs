@@ -9,9 +9,9 @@ use mpl_oss::academy::{
     submit_lab_verification, DEFAULT_ACADEMY_BASE_URL,
 };
 use mpl_oss::ballast::{
-    generate_serve_plan_with_options, issue_ballast_oags_grant, profile_status as ballast_status,
-    run_ballast_fixture_demo, run_ballast_verify_ledger, AssuranceTier, BallastBackend,
-    ServePlanOptions,
+    generate_serve_plan_with_options, init_ballast_local, install_ballast_release,
+    issue_ballast_oags_grant, profile_status as ballast_status, run_ballast_fixture_demo,
+    run_ballast_verify_ledger, AssuranceTier, BallastBackend, ServePlanOptions,
 };
 use mpl_oss::bundle::{export_bundle, import_bundle};
 use mpl_oss::fips::run_fips_check;
@@ -115,7 +115,7 @@ enum Commands {
     },
     /// Report local mindpool-fips build & cryptographic readiness
     FipsCheck,
-    /// Inspect Ballast v0.5.0 attested inference plane status, serve plans, grants, and ledgers
+    /// Inspect Ballast v0.6.0 attested inference plane, install verified binaries, and bootstrap local TLS/OAGS
     Ballast {
         #[command(subcommand)]
         action: BallastAction,
@@ -167,8 +167,22 @@ enum BundleAction {
 
 #[derive(Debug, Subcommand)]
 enum BallastAction {
-    /// Inspect Ballast v0.5.0 binary, 0o600 UDS, observed ledgers, and hardware TEE readiness
+    /// Inspect Ballast v0.6.0 binary, 0o600 UDS, observed ledgers, and hardware TEE readiness
     Status {
+        #[arg(long)]
+        fixtures_only: bool,
+    },
+    /// Download and SHA-256-verify the pinned Ballast GitHub release binary into isolated mpl/bin
+    Install {
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        expected_sha256: Option<String>,
+        #[arg(long)]
+        fips: bool,
+    },
+    /// Bootstrap isolated local TLS 1.3 cert, 0o600 metrics token, and Pillar 02 OAGS issuer keypair
+    InitLocal {
         #[arg(long)]
         fixtures_only: bool,
     },
@@ -414,6 +428,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let report = ballast_status(&paths, fixtures_only);
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
+            BallastAction::Install {
+                version,
+                expected_sha256,
+                fips,
+            } => {
+                let report = install_ballast_release(
+                    &paths,
+                    version.as_deref(),
+                    expected_sha256.as_deref(),
+                    fips,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            BallastAction::InitLocal { fixtures_only } => {
+                let report = init_ballast_local(&paths, fixtures_only)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
             BallastAction::Plan {
                 pack_id,
                 backend,
@@ -463,6 +495,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 expected_head_sha256,
             } => {
                 let summary = run_ballast_verify_ledger(
+                    &paths,
                     &ledger,
                     &pubkey,
                     expected_min_seq,

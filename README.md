@@ -15,11 +15,11 @@ Mindpool's Sovereign AI infrastructure locally on hardware you own.
   `task-runtime` (`v0.2.1`) running in a separate `0o700` state directory with its own `0o600`
   Unix socket, CLI approvals (`mpl approve`), and Ed25519 evidence verification.
 - **Attested Inference Boundary (`--profile ballast` / `mpl ballast`):**
-  `ballast` (`v0.5.0`, Apache-2.0) wraps unmodified `vLLM`, `SGLang`, `MLX`, and `llama.cpp`
+  `ballast` (`v0.6.0`, Apache-2.0) wraps unmodified `vLLM`, `SGLang`, `MLX`, and `llama.cpp`
   backends over `0o600` Unix sockets in an isolated `0o700` state directory — enforcing 3
   fail-closed assurance tiers (`sovereign-local`, `confidential-cpu`, `confidential-gpu`),
-  RFC 9180 HPKE encryption, structured outputs, operator-authenticated `/metrics`, content-free
-  OIPS locality signals, and Ed25519 OAGS receipts (`ballast verify-ledger`).
+  RFC 9180 HPKE encryption, OpenAI tool calling, structured outputs, operator-authenticated
+  `/metrics`, content-free OIPS locality signals, and Ed25519 OAGS receipts (`ballast verify-ledger`).
 - **Low-RAM / WSL2 Mode (`--fixtures-only`):**
   Run Pillar 01 demos, Pillar 02 governance flows, and `mpl studio` using bundled synthetic
   fixtures without downloading 4–8 GiB GGUF weights.
@@ -33,9 +33,11 @@ mpl models list
 # Pull a release-pinned GGUF pack with exact commit SHA and SHA-256 verification
 mpl pull keel-sql-warehouse-v1
 
-# Inspect Ballast v0.5.0 attested inference plane status, serve plan, and OAGS grant issuance
+# Install SHA-256-verified Ballast v0.6.0, bootstrap local TLS/OAGS/metrics, and inspect serve plans
+mpl ballast install
+mpl ballast init-local --fixtures-only
 mpl ballast status --fixtures-only
-mpl ballast plan keel-sql-warehouse-v1 --backend llama-cpp --fixtures-only
+mpl ballast plan keel-sql-warehouse-v1 --backend llama-cpp --enable-metrics --fixtures-only
 mpl ballast issue-grant keel-sql-warehouse-v1 --audience <ballast-audience-sha256> --fixtures-only
 
 # Run a local Pillar 01 + Pillar 02 + Ballast fixture demo (works on 8 GB laptops & WSL2)
