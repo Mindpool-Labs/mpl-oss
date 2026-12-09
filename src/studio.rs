@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
 use crate::academy::execute_local_lab_checks;
-use crate::ballast::profile_status as ballast_status;
+use crate::ballast::{probe_ballast_live, profile_status as ballast_status, BallastLiveSnapshot};
 use crate::fips::run_fips_check;
 use crate::oags::{
     decide_fixture_grant, list_fixture_grants_readonly, list_live_grants_over_socket, OagsError,
@@ -48,6 +48,7 @@ pub struct StudioState {
     pub paths: Arc<RuntimePaths>,
     launch_nonce: Arc<Mutex<LaunchNonceState>>,
     bearer_token: Arc<Zeroizing<String>>,
+    live_probe_cache: Arc<tokio::sync::Mutex<Option<(Instant, BallastLiveSnapshot)>>>,
 }
 
 impl StudioState {
@@ -73,6 +74,7 @@ impl StudioState {
                 consumed: false,
             })),
             bearer_token: Arc::new(bearer),
+            live_probe_cache: Arc::new(tokio::sync::Mutex::new(None)),
         };
         (state, nonce)
     }
@@ -434,6 +436,22 @@ async fn api_ballast(State(state): State<StudioState>, headers: HeaderMap) -> Re
     with_security_headers(Json(ballast_status(&state.paths, state.fixtures_only)).into_response())
 }
 
+async fn api_ballast_live(State(state): State<StudioState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_protected_get(&headers, &state) {
+        return resp;
+    }
+    // Serialize live probes (max 1 concurrent child) and share fresh snapshots for 2 seconds.
+    let mut cache = state.live_probe_cache.lock().await;
+    if let Some((ts, ref cached)) = *cache {
+        if ts.elapsed() < Duration::from_secs(2) {
+            return with_security_headers(Json(cached.clone()).into_response());
+        }
+    }
+    let snapshot = probe_ballast_live(&state.paths, state.fixtures_only).await;
+    *cache = Some((Instant::now(), snapshot.clone()));
+    with_security_headers(Json(snapshot).into_response())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LabPreviewRequest {
@@ -475,6 +493,7 @@ pub fn build_studio_router(state: StudioState) -> Router {
         .route("/api/oags/fixture-decide", post(api_oags_fixture_decide))
         .route("/api/fips", get(api_fips))
         .route("/api/ballast", get(api_ballast))
+        .route("/api/ballast/live", get(api_ballast_live))
         .route("/api/labs/preview", post(api_labs_preview))
         .with_state(state)
 }
@@ -699,7 +718,26 @@ mod tests {
             .unwrap();
         assert_eq!(live_approve.status(), StatusCode::FORBIDDEN);
 
-        // 6. Calling lab preview for l3a-governance runs in an isolated temp sandbox and
+        // 6. Protected GET /api/ballast/live returns a fail-closed loopback telemetry snapshot.
+        let ballast_live = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ballast/live")
+                    .header(header::HOST, &host)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ballast_live.status(), StatusCode::OK);
+        let live_body = ballast_live.into_body().collect().await.unwrap().to_bytes();
+        let live_json: serde_json::Value = serde_json::from_slice(&live_body).unwrap();
+        assert_eq!(live_json["reachable"], false);
+        assert_eq!(live_json["attestation_verified"], false);
+
+        // 7. Calling lab preview for l3a-governance runs in an isolated temp sandbox and
         //    leaves live OAGS state directory & evidence log completely untouched.
         let lab_preview = app
             .oneshot(

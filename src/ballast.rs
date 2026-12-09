@@ -15,6 +15,8 @@ use crate::runtime_dir::RuntimePaths;
 use crate::trust::{sha256_hex, CapabilityPack, Catalog};
 
 pub const PINNED_BALLAST_VERSION: &str = "v0.6.0";
+pub const DEFAULT_BALLAST_LISTEN: &str = "127.0.0.1:8443";
+pub const DEFAULT_BALLAST_URL: &str = "https://127.0.0.1:8443";
 pub const RECEIPT_SCHEMA_V1: &str = "oags.inference-receipt.v1";
 pub const BALLAST_GRANT_SCHEMA_V1: &str = "oags.inference-grant.v1";
 pub const BALLAST_GRANT_DOMAIN: &[u8] = b"ballast:oags:inference-grant:v1\0";
@@ -63,6 +65,12 @@ pub enum BallastError {
     LedgerVerificationFailed(String),
     #[error("ballast install failed: {0}")]
     InstallFailed(String),
+    #[error("ballast serve failed: {0}")]
+    ServeFailed(String),
+    #[error("ballast attest failed: {0}")]
+    AttestFailed(String),
+    #[error("ballast chat failed: {0}")]
+    ChatFailed(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -1861,6 +1869,1135 @@ pub async fn install_ballast_release(
     })
 }
 
+/// Options for launching a live local Ballast proxy via `mpl ballast serve`.
+#[derive(Debug, Clone)]
+pub struct BallastServeOptions {
+    pub listen: std::net::SocketAddr,
+    pub backend: BallastBackend,
+    pub tier: AssuranceTier,
+    pub enable_metrics: bool,
+    pub spawn_bin: Option<PathBuf>,
+    pub spawn_args: Vec<String>,
+    pub upstream_loopback: Option<std::net::SocketAddr>,
+    pub fixtures_only: bool,
+}
+
+/// Options for verifying live remote attestation via `mpl ballast attest`.
+#[derive(Debug, Clone)]
+pub struct BallastAttestOptions {
+    pub url: String,
+    pub ca_cert: Option<PathBuf>,
+    pub pin_spki: Option<String>,
+    pub require_hpke: bool,
+    pub fixtures_only: bool,
+}
+
+/// Verified attestation output returned by `mpl ballast attest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BallastAttestReport {
+    pub verified: bool,
+    pub url: String,
+    pub audience_sha256: String,
+    pub receipt_verifying_key_base64: String,
+    pub bundle: serde_json::Value,
+}
+
+/// Options for end-to-end attested chat via `mpl ballast chat`.
+#[derive(Debug, Clone)]
+pub struct BallastChatOptions {
+    pub pack_id: String,
+    pub prompt_file: Option<PathBuf>,
+    pub prompt_stdin: bool,
+    pub system_file: Option<PathBuf>,
+    pub url: String,
+    pub ca_cert: Option<PathBuf>,
+    pub pin_spki: Option<String>,
+    pub max_tokens: Option<u32>,
+    pub stream: bool,
+    pub plaintext: bool,
+    pub tenant_id: String,
+    pub min_tier: AssuranceTier,
+    pub timeout_secs: u64,
+    pub fixtures_only: bool,
+}
+
+/// Content-free live telemetry snapshot returned to `mpl studio` (`GET /api/ballast/live`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BallastLiveSnapshot {
+    pub status: String,
+    pub reachable: bool,
+    pub url: String,
+    pub attestation_verified: bool,
+    pub audience_sha256: Option<String>,
+    pub assurance_tier: Option<String>,
+    pub model_id: Option<String>,
+    pub fips_mode: Option<bool>,
+    pub metrics_available: bool,
+    pub metrics_summary: BTreeMap<String, u64>,
+    pub detail: String,
+}
+
+const MAX_CA_CERT_BYTES: usize = 64 * 1024;
+const MAX_PROMPT_STAGING_BYTES: usize = 512 * 1024;
+const MAX_ATTEST_STDOUT_BYTES: usize = 256 * 1024;
+const MAX_ATTEST_STDERR_BYTES: usize = 16 * 1024;
+
+/// RAII `0o600` ephemeral file inside a `0o700` state directory.
+/// Retains the original opened descriptor so `Drop` overwrites via the original FD (never
+/// reopening by pathname) and unlinks the file on drop (best-effort cleanup).
+struct EphemeralSecretFile {
+    path: PathBuf,
+    file: File,
+    len: usize,
+}
+
+impl EphemeralSecretFile {
+    fn create(dir: &Path, prefix: &str, contents: &[u8]) -> Result<Self, BallastError> {
+        use rand::RngCore;
+        let mut nonce = [0u8; 8];
+        OsRng.fill_bytes(&mut nonce);
+        let path = dir.join(format!(
+            ".{prefix}.{}.{}.tmp",
+            std::process::id(),
+            hex::encode(nonce)
+        ));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        // Construct the RAII guard immediately so any subsequent validation/write error still unlinks.
+        let mut guard = Self { path, file, len: 0 };
+        validate_private_regular_fd(&guard.file, prefix)?;
+        guard.file.write_all(contents)?;
+        guard.len = contents.len();
+        guard.file.sync_all()?;
+        Ok(guard)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralSecretFile {
+    fn drop(&mut self) {
+        if self.len > 0 && self.file.seek(SeekFrom::Start(0)).is_ok() {
+            let chunk = [0u8; 4096];
+            let mut remaining = self.len;
+            while remaining > 0 {
+                let n = remaining.min(chunk.len());
+                if self.file.write_all(&chunk[..n]).is_err() {
+                    break;
+                }
+                remaining -= n;
+            }
+            let _ = self.file.sync_all();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn read_bounded_regular_file(
+    path: &Path,
+    label: &str,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, BallastError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            BallastError::InvalidArgument(format!(
+                "{label} ({}) not accessible: {e}",
+                path.display()
+            ))
+        })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(BallastError::InvalidArgument(format!(
+            "{label} ({}) must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take((max_bytes as u64) + 1).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(BallastError::InvalidArgument(format!(
+            "{label} exceeds {max_bytes}-byte bound"
+        )));
+    }
+    Ok(buf)
+}
+
+fn read_bounded_stdin(max_bytes: usize) -> Result<Zeroizing<Vec<u8>>, BallastError> {
+    let mut buf = Zeroizing::new(Vec::new());
+    std::io::stdin()
+        .take((max_bytes as u64) + 1)
+        .read_to_end(&mut buf)?;
+    if buf.is_empty() {
+        return Err(BallastError::InvalidArgument(
+            "--prompt-stdin received empty input".to_string(),
+        ));
+    }
+    if buf.len() > max_bytes {
+        return Err(BallastError::InvalidArgument(format!(
+            "--prompt-stdin exceeded {max_bytes}-byte bound"
+        )));
+    }
+    Ok(buf)
+}
+
+fn decode_std_b64_char(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Strictly decodes a canonical 44-character standard base64 32-byte Ed25519 verifying key
+/// (43 data chars + single `=` pad, rejecting surrounding whitespace and non-zero padding bits).
+pub fn decode_base64_standard_32(input: &str) -> Result<[u8; 32], BallastError> {
+    let bytes = input.as_bytes();
+    if bytes.len() != 44 || bytes[43] != b'=' {
+        return Err(BallastError::InvalidKey(
+            "expected 44-character canonical standard base64 32-byte key".to_string(),
+        ));
+    }
+    let mut out = [0u8; 32];
+    let mut out_idx = 0usize;
+    for chunk_idx in 0..10 {
+        let base = chunk_idx * 4;
+        let v0 = decode_std_b64_char(bytes[base])
+            .ok_or_else(|| BallastError::InvalidKey("invalid base64 character".to_string()))?;
+        let v1 = decode_std_b64_char(bytes[base + 1])
+            .ok_or_else(|| BallastError::InvalidKey("invalid base64 character".to_string()))?;
+        let v2 = decode_std_b64_char(bytes[base + 2])
+            .ok_or_else(|| BallastError::InvalidKey("invalid base64 character".to_string()))?;
+        let v3 = decode_std_b64_char(bytes[base + 3])
+            .ok_or_else(|| BallastError::InvalidKey("invalid base64 character".to_string()))?;
+        out[out_idx] = (v0 << 2) | (v1 >> 4);
+        out[out_idx + 1] = (v1 << 4) | (v2 >> 2);
+        out[out_idx + 2] = (v2 << 6) | v3;
+        out_idx += 3;
+    }
+    // Final 3 data chars + '=' pad -> 2 remaining bytes (low 2 bits of v2 must be 0).
+    let v0 = decode_std_b64_char(bytes[40])
+        .ok_or_else(|| BallastError::InvalidKey("invalid base64 character".to_string()))?;
+    let v1 = decode_std_b64_char(bytes[41])
+        .ok_or_else(|| BallastError::InvalidKey("invalid base64 character".to_string()))?;
+    let v2 = decode_std_b64_char(bytes[42])
+        .ok_or_else(|| BallastError::InvalidKey("invalid base64 character".to_string()))?;
+    if v2 & 0x03 != 0 {
+        return Err(BallastError::InvalidKey(
+            "non-canonical base64 padding bits rejected".to_string(),
+        ));
+    }
+    out[30] = (v0 << 2) | (v1 >> 4);
+    out[31] = (v1 << 4) | (v2 >> 2);
+    Ok(out)
+}
+
+/// Validates a Ballast HTTPS origin (`https://<host>[:<port>]` with root path only), rejecting
+/// raw control characters, whitespace, backslashes, userinfo, subpaths, queries, and fragments.
+pub fn validate_ballast_https_url(raw: &str) -> Result<String, BallastError> {
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
+        return Err(BallastError::InvalidArgument(
+            "--url contains invalid control characters, whitespace, or backslashes".to_string(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(raw).map_err(|_| {
+        BallastError::InvalidArgument("--url must be a valid https:// origin".to_string())
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(BallastError::InvalidArgument(
+            "--url must use the https:// scheme".to_string(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(BallastError::InvalidArgument(
+            "--url must not contain userinfo credentials".to_string(),
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(BallastError::InvalidArgument(
+            "--url must include a non-empty host".to_string(),
+        ));
+    };
+    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(BallastError::InvalidArgument(
+            "--url must be an https:// origin without subpath, query, or fragment".to_string(),
+        ));
+    }
+    match parsed.port() {
+        Some(port) => Ok(format!("https://{host}:{port}")),
+        None => Ok(format!("https://{host}")),
+    }
+}
+
+fn assurance_tier_rank(tier: AssuranceTier) -> u8 {
+    match tier {
+        AssuranceTier::SovereignLocal => 1,
+        AssuranceTier::ConfidentialCpu => 2,
+        AssuranceTier::ConfidentialGpu => 3,
+    }
+}
+
+fn parse_assurance_tier_str(s: &str) -> Option<AssuranceTier> {
+    match s {
+        "sovereign-local" => Some(AssuranceTier::SovereignLocal),
+        "confidential-cpu" => Some(AssuranceTier::ConfidentialCpu),
+        "confidential-gpu" => Some(AssuranceTier::ConfidentialGpu),
+        _ => None,
+    }
+}
+
+/// Runs a child command with `.kill_on_drop(true)`, bounded stdout/stderr readers, and strict
+/// timeout + explicit kill/reap on timeout or stream overflow.
+async fn run_bounded_child(
+    cmd: &mut tokio::process::Command,
+    timeout: std::time::Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), BallastError> {
+    use tokio::io::AsyncReadExt;
+
+    cmd.kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| BallastError::AttestFailed(format!("failed to spawn ballast: {e}")))?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| BallastError::AttestFailed("child stdout unavailable".to_string()))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| BallastError::AttestFailed("child stderr unavailable".to_string()))?;
+
+    let read_fut = async {
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let mut out_reader = (&mut stdout_pipe).take((max_stdout as u64) + 1);
+        let mut err_reader = (&mut stderr_pipe).take((max_stderr as u64) + 1);
+        let (out_res, err_res) = tokio::join!(
+            out_reader.read_to_end(&mut out_buf),
+            err_reader.read_to_end(&mut err_buf)
+        );
+        out_res?;
+        err_res?;
+        if out_buf.len() > max_stdout || err_buf.len() > max_stderr {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "child output exceeded byte cap",
+            ));
+        }
+        let status = child.wait().await?;
+        Ok((status, out_buf, err_buf))
+    };
+
+    match tokio::time::timeout(timeout, read_fut).await {
+        Ok(Ok(res)) => Ok(res),
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(BallastError::AttestFailed(format!(
+                "ballast child I/O or bound error: {e}"
+            )))
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(BallastError::AttestFailed(
+                "ballast attest timed out".to_string(),
+            ))
+        }
+    }
+}
+
+/// Builds the exact trusted `ballast serve` binary path and argument vector for local execution.
+///
+/// Enforces:
+/// - Loopback-only `--listen` address (never exposes Ballast to `0.0.0.0`)
+/// - Isolated TLS cert/key and Pillar 02 OAGS issuer pubkey provisioned via `mpl ballast init-local`
+/// - Fail-closed tier validation, `0o600` UDS check, and `sovereign-local`-only `--spawn-bin` / `--upstream-loopback`
+pub fn build_ballast_serve_argv(
+    catalog: &Catalog,
+    paths: &RuntimePaths,
+    pack_id: &str,
+    opts: &BallastServeOptions,
+) -> Result<(PathBuf, Vec<String>), BallastError> {
+    if !opts.listen.ip().is_loopback() {
+        return Err(BallastError::InvalidArgument(format!(
+            "--listen ({}) must be a loopback address (127.0.0.1 or ::1)",
+            opts.listen
+        )));
+    }
+    if !opts.spawn_args.is_empty() && opts.spawn_bin.is_none() {
+        return Err(BallastError::InvalidArgument(
+            "--spawn-arg requires --spawn-bin".to_string(),
+        ));
+    }
+    if let Some(loopback) = opts.upstream_loopback {
+        if opts.tier != AssuranceTier::SovereignLocal {
+            return Err(BallastError::TierUnavailable {
+                tier: opts.tier.as_str().to_string(),
+                reason: "--upstream-loopback is permitted only on sovereign-local".to_string(),
+            });
+        }
+        if !loopback.ip().is_loopback() {
+            return Err(BallastError::InvalidArgument(format!(
+                "--upstream-loopback ({loopback}) must be a loopback address"
+            )));
+        }
+    }
+
+    let bin = resolve_ballast_binary(paths)
+        .filter(|p| p.is_absolute())
+        .ok_or(BallastError::BinaryNotInstalled)?;
+
+    let plan = generate_serve_plan_with_options(
+        catalog,
+        paths,
+        pack_id,
+        opts.backend,
+        opts.tier,
+        opts.fixtures_only,
+        &ServePlanOptions {
+            enable_metrics: opts.enable_metrics,
+            spawn_bin: opts.spawn_bin.clone(),
+        },
+    )?;
+
+    let state_dir = if opts.fixtures_only {
+        &paths.ballast_fixtures_dir
+    } else {
+        &paths.ballast_state_dir
+    };
+    let key_dir = if opts.fixtures_only {
+        &paths.ballast_fixtures_dir
+    } else {
+        &paths.oags_state_dir
+    };
+
+    let tls_cert = state_dir.join("ballast-loopback.crt");
+    let tls_key = state_dir.join("ballast-loopback.key");
+    if !is_private_regular_file(&tls_cert) || !is_private_regular_file(&tls_key) {
+        return Err(BallastError::ServeFailed(
+            "local loopback TLS credentials missing or insecure; run `mpl ballast init-local` first"
+                .to_string(),
+        ));
+    }
+    if opts.enable_metrics && !is_private_regular_file(&state_dir.join("ballast-metrics.token")) {
+        return Err(BallastError::ServeFailed(
+            "0o600 ballast-metrics.token missing; run `mpl ballast init-local` first".to_string(),
+        ));
+    }
+
+    let issuer_pub_path = key_dir.join("oags-ballast-issuer.pub");
+    let issuer_vk = load_enrolled_fixture_verifying_key(&issuer_pub_path).map_err(|_| {
+        BallastError::ServeFailed(
+            "OAGS issuer pubkey missing; run `mpl ballast init-local` first".to_string(),
+        )
+    })?;
+    let issuer_id = if opts.fixtures_only {
+        "mpl-oags-fixture-issuer"
+    } else {
+        "mpl-oags-local-issuer"
+    };
+    let issuer_pubkey_b64 = encode_base64_standard(&issuer_vk.to_bytes());
+
+    let mut args = Vec::with_capacity(plan.serve_flags.len() + opts.spawn_args.len() * 2 + 12);
+    let mut skip_next = false;
+    for flag in &plan.serve_flags {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if flag == "--listen" {
+            args.push("--listen".to_string());
+            args.push(opts.listen.to_string());
+            skip_next = true;
+            continue;
+        }
+        if flag == "--upstream-uds" && opts.upstream_loopback.is_some() {
+            skip_next = true;
+            continue;
+        }
+        args.push(flag.clone());
+    }
+    if let Some(loopback) = opts.upstream_loopback {
+        args.push("--upstream-loopback".to_string());
+        args.push(loopback.to_string());
+        args.push("--allow-loopback-upstream".to_string());
+    }
+    args.push("--tls-cert".to_string());
+    args.push(tls_cert.display().to_string());
+    args.push("--tls-key".to_string());
+    args.push(tls_key.display().to_string());
+    args.push("--oags-issuer-id".to_string());
+    args.push(issuer_id.to_string());
+    args.push("--oags-issuer-pubkey".to_string());
+    args.push(issuer_pubkey_b64);
+    for sa in &opts.spawn_args {
+        args.push("--spawn-arg".to_string());
+        args.push(sa.clone());
+    }
+
+    Ok((bin, args))
+}
+
+/// Launches the verified `ballast serve` binary in the foreground with `env_clear()`,
+/// allowing a bounded 5-second graceful shutdown grace period on `Ctrl+C` before force-killing.
+pub async fn run_ballast_serve(
+    catalog: &Catalog,
+    paths: &RuntimePaths,
+    pack_id: &str,
+    opts: &BallastServeOptions,
+) -> Result<(), BallastError> {
+    let (bin, args) = build_ballast_serve_argv(catalog, paths, pack_id, opts)?;
+    let mut child = tokio::process::Command::new(&bin)
+        .env_clear()
+        .kill_on_drop(true)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .map_err(|e| BallastError::ServeFailed(format!("failed to spawn ballast: {e}")))?;
+
+    let status = tokio::select! {
+        res = child.wait() => {
+            res.map_err(|e| BallastError::ServeFailed(format!("failed waiting on ballast: {e}")))?
+        }
+        _ = tokio::signal::ctrl_c() => {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+                Ok(Ok(s)) => s,
+                _ => {
+                    let _ = child.kill().await;
+                    child
+                        .wait()
+                        .await
+                        .map_err(|e| BallastError::ServeFailed(format!("shutdown wait failed: {e}")))?
+                }
+            }
+        }
+    };
+
+    if !status.success() {
+        return Err(BallastError::ServeFailed(format!(
+            "ballast exited with status {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// Internal attestation helper using already-verified CA PEM bytes staged in a `0o600` private file
+/// to avoid path TOCTOU between repeated opens.
+async fn run_ballast_attest_with_staged_ca(
+    bin: &Path,
+    state_dir: &Path,
+    origin: &str,
+    ca_pem_bytes: &[u8],
+    pin_spki: Option<&str>,
+    require_hpke: bool,
+    timeout: std::time::Duration,
+) -> Result<BallastAttestReport, BallastError> {
+    if let Some(pin) = pin_spki {
+        if !is_lower_hex_64(pin) {
+            return Err(BallastError::InvalidArgument(
+                "--pin-spki must be 64 lowercase hex characters".to_string(),
+            ));
+        }
+    }
+    let attest_url = format!("{origin}/v1/attestation");
+    let staged_ca = EphemeralSecretFile::create(state_dir, "ballast-ca", ca_pem_bytes)?;
+
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.env_clear()
+        .arg("attest")
+        .arg("--url")
+        .arg(&attest_url)
+        .arg("--ca-cert")
+        .arg(staged_ca.path());
+    if let Some(pin) = pin_spki {
+        cmd.arg("--pin-spki").arg(pin);
+    }
+    if require_hpke {
+        cmd.arg("--require-hpke");
+    }
+
+    let (status, stdout, stderr) = run_bounded_child(
+        &mut cmd,
+        timeout,
+        MAX_ATTEST_STDOUT_BYTES,
+        MAX_ATTEST_STDERR_BYTES,
+    )
+    .await?;
+
+    if !status.success() {
+        let lower = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
+        let reason = if lower.contains("connection refused")
+            || lower.contains("connect error")
+            || lower.contains("timed out")
+        {
+            "connection_refused"
+        } else if lower.contains("certificate") || lower.contains("tls") {
+            "tls_verification_failed"
+        } else if lower.contains("signature") || lower.contains("attestation") {
+            "attestation_verification_failed"
+        } else {
+            "child_exit_nonzero"
+        };
+        return Err(BallastError::AttestFailed(format!(
+            "ballast attest failed ({reason}, status {status})"
+        )));
+    }
+
+    let bundle: serde_json::Value = serde_json::from_slice(&stdout)?;
+    let vk_b64 = bundle
+        .get("receipt_verifying_key_base64")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            BallastError::AttestFailed(
+                "verified attestation bundle missing receipt_verifying_key_base64".to_string(),
+            )
+        })?
+        .to_string();
+    let vk_bytes = decode_base64_standard_32(&vk_b64)?;
+    let vk = VerifyingKey::from_bytes(&vk_bytes).map_err(|e| {
+        BallastError::AttestFailed(format!("invalid Ed25519 verifying key in bundle: {e}"))
+    })?;
+    if vk.is_weak() {
+        return Err(BallastError::AttestFailed(
+            "weak / small-order Ed25519 verifying key rejected".to_string(),
+        ));
+    }
+    let audience_sha256 = sha256_hex(&vk_bytes);
+
+    Ok(BallastAttestReport {
+        verified: true,
+        url: attest_url,
+        audience_sha256,
+        receipt_verifying_key_base64: vk_b64,
+        bundle,
+    })
+}
+
+/// Fetches and cryptographically verifies a live Ballast attestation bundle via the trusted
+/// `ballast attest` binary (`env_clear()`), returning the verified bundle and derived
+/// `audience_sha256` for OAGS grant minting.
+pub async fn run_ballast_attest(
+    paths: &RuntimePaths,
+    opts: &BallastAttestOptions,
+) -> Result<BallastAttestReport, BallastError> {
+    let bin = resolve_ballast_binary(paths)
+        .filter(|p| p.is_absolute())
+        .ok_or(BallastError::BinaryNotInstalled)?;
+    let origin = validate_ballast_https_url(&opts.url)?;
+    let state_dir = if opts.fixtures_only {
+        &paths.ballast_fixtures_dir
+    } else {
+        &paths.ballast_state_dir
+    };
+    let ca_cert = opts
+        .ca_cert
+        .clone()
+        .unwrap_or_else(|| state_dir.join("ballast-loopback.crt"));
+    let ca_pem_bytes = read_bounded_regular_file(&ca_cert, "--ca-cert", MAX_CA_CERT_BYTES)?;
+
+    run_ballast_attest_with_staged_ca(
+        &bin,
+        state_dir,
+        &origin,
+        &ca_pem_bytes,
+        opts.pin_spki.as_deref(),
+        opts.require_hpke,
+        std::time::Duration::from_secs(15),
+    )
+    .await
+}
+
+/// Runs a full end-to-end attested inference chat request:
+/// 1. Reads CA cert and prompt/system inputs once via `O_NOFOLLOW | O_NONBLOCK` into private `0o600` staging
+/// 2. Verifies live TLS 1.3 + Ed25519 attestation and enforces requested `pack_id` & `min_tier` client-side
+/// 3. Mints a short-lived (120s) Ed25519 `X-OAGS-Grant` bound to that exact instance's `audience_sha256`
+/// 4. Executes trusted `ballast chat` with timeout + cancellation cleanup (HPKE by default + OAGS receipt verification)
+pub async fn run_ballast_chat(
+    catalog: &Catalog,
+    paths: &RuntimePaths,
+    opts: &BallastChatOptions,
+) -> Result<(), BallastError> {
+    if opts.prompt_stdin == opts.prompt_file.is_some() {
+        return Err(BallastError::InvalidArgument(
+            "provide exactly one of --prompt-file or --prompt-stdin".to_string(),
+        ));
+    }
+    if !(1..=600).contains(&opts.timeout_secs) {
+        return Err(BallastError::InvalidArgument(
+            "--timeout-secs must be between 1 and 600".to_string(),
+        ));
+    }
+    let bin = resolve_ballast_binary(paths)
+        .filter(|p| p.is_absolute())
+        .ok_or(BallastError::BinaryNotInstalled)?;
+    let origin = validate_ballast_https_url(&opts.url)?;
+    let state_dir = if opts.fixtures_only {
+        &paths.ballast_fixtures_dir
+    } else {
+        &paths.ballast_state_dir
+    };
+    let ca_cert = opts
+        .ca_cert
+        .clone()
+        .unwrap_or_else(|| state_dir.join("ballast-loopback.crt"));
+    let ca_pem_bytes = read_bounded_regular_file(&ca_cert, "--ca-cert", MAX_CA_CERT_BYTES)?;
+    let staged_ca = EphemeralSecretFile::create(state_dir, "ballast-ca", &ca_pem_bytes)?;
+
+    let prompt_bytes = if opts.prompt_stdin {
+        read_bounded_stdin(MAX_PROMPT_STAGING_BYTES)?
+    } else if let Some(ref pf) = opts.prompt_file {
+        read_bounded_regular_file(pf, "--prompt-file", MAX_PROMPT_STAGING_BYTES)?
+    } else {
+        return Err(BallastError::InvalidArgument(
+            "provide exactly one of --prompt-file or --prompt-stdin".to_string(),
+        ));
+    };
+    let staged_prompt = EphemeralSecretFile::create(state_dir, "ballast-prompt", &prompt_bytes)?;
+    drop(prompt_bytes);
+
+    let staged_system = if let Some(ref sf) = opts.system_file {
+        let sys_bytes = read_bounded_regular_file(sf, "--system-file", MAX_PROMPT_STAGING_BYTES)?;
+        let guard = EphemeralSecretFile::create(state_dir, "ballast-system", &sys_bytes)?;
+        drop(sys_bytes);
+        Some(guard)
+    } else {
+        None
+    };
+
+    // 1. Live attestation over the exact same staged CA cert.
+    let attest = run_ballast_attest_with_staged_ca(
+        &bin,
+        state_dir,
+        &origin,
+        &ca_pem_bytes,
+        opts.pin_spki.as_deref(),
+        !opts.plaintext,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+
+    // 2. Enforce client-side assurance tier and model identity BEFORE minting grant or sending prompt.
+    let observed_model = attest
+        .bundle
+        .get("model_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if observed_model != opts.pack_id {
+        return Err(BallastError::ChatFailed(format!(
+            "attested model_id '{observed_model}' does not match requested pack '{}'",
+            opts.pack_id
+        )));
+    }
+    let observed_tier_str = attest
+        .bundle
+        .get("assurance_tier")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let observed_tier = parse_assurance_tier_str(observed_tier_str).ok_or_else(|| {
+        BallastError::ChatFailed(format!(
+            "attested assurance_tier '{observed_tier_str}' is unrecognized"
+        ))
+    })?;
+    if assurance_tier_rank(observed_tier) < assurance_tier_rank(opts.min_tier) {
+        return Err(BallastError::TierUnavailable {
+            tier: opts.min_tier.as_str().to_string(),
+            reason: format!(
+                "attested server tier '{}' is below required --min-tier '{}'",
+                observed_tier.as_str(),
+                opts.min_tier.as_str()
+            ),
+        });
+    }
+
+    // 3. Mint short-lived Ed25519 OAGS grant bound to the attested instance.
+    let grant = issue_ballast_oags_grant(
+        catalog,
+        paths,
+        &opts.pack_id,
+        &attest.audience_sha256,
+        &opts.tenant_id,
+        opts.min_tier,
+        120,
+        opts.fixtures_only,
+    )?;
+    let grant_envelope = Zeroizing::new(grant.envelope);
+    let staged_grant =
+        EphemeralSecretFile::create(state_dir, "ballast-grant", grant_envelope.as_bytes())?;
+    drop(grant_envelope);
+
+    // 4. Invoke trusted `ballast chat` with env_clear(), kill_on_drop, and deadline.
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.env_clear()
+        .kill_on_drop(true)
+        .arg("chat")
+        .arg("--url")
+        .arg(&origin)
+        .arg("--model")
+        .arg(&opts.pack_id)
+        .arg("--ca-cert")
+        .arg(staged_ca.path())
+        .arg("--grant-file")
+        .arg(staged_grant.path())
+        .arg("--prompt-file")
+        .arg(staged_prompt.path())
+        .arg("--min-tier")
+        .arg(opts.min_tier.as_str())
+        .arg("--timeout-secs")
+        .arg(opts.timeout_secs.to_string());
+    if let Some(ref st) = staged_system {
+        cmd.arg("--system-file").arg(st.path());
+    }
+    if let Some(ref pin) = opts.pin_spki {
+        cmd.arg("--pin-spki").arg(pin);
+    }
+    if let Some(max_tok) = opts.max_tokens {
+        cmd.arg("--max-tokens").arg(max_tok.to_string());
+    }
+    if opts.stream {
+        cmd.arg("--stream");
+    }
+    if opts.plaintext {
+        cmd.arg("--plaintext");
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| BallastError::ChatFailed(format!("failed to invoke ballast chat: {e}")))?;
+
+    let deadline = std::time::Duration::from_secs(opts.timeout_secs.saturating_add(5));
+    let status = tokio::select! {
+        res = tokio::time::timeout(deadline, child.wait()) => {
+            match res {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => return Err(BallastError::ChatFailed(format!("ballast chat wait error: {e}"))),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(BallastError::ChatFailed("ballast chat timed out".to_string()));
+                }
+            }
+        }
+        _ = tokio::signal::ctrl_c() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(BallastError::ChatFailed("ballast chat interrupted".to_string()));
+        }
+    };
+
+    if !status.success() {
+        return Err(BallastError::ChatFailed(format!(
+            "ballast chat exited with status {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_allowlisted_metric_label(key: &str, val: &str) -> bool {
+    match key {
+        "route" => matches!(val, "chat" | "completions" | "embeddings"),
+        "hpke" | "fips" => matches!(val, "true" | "false"),
+        "outcome" => matches!(
+            val,
+            "succeeded"
+                | "upstream_error"
+                | "client_aborted"
+                | "budget_exhausted"
+                | "usage_unknown"
+        ),
+        "kind" => matches!(val, "prompt" | "completion"),
+        "tier" => AssuranceTier::is_valid_str(val),
+        "backend" => matches!(val, "vllm" | "sglang" | "mlx" | "llama-cpp"),
+        _ => false,
+    }
+}
+
+/// Parses strictly allowlisted, content-free integer `ballast_*` counters/gauges from Prometheus
+/// text exposition format. Any unknown metric name or non-enumerated label key/value is dropped.
+pub fn parse_ballast_metrics_summary(text: &str) -> BTreeMap<String, u64> {
+    const ALLOWED_METRICS: &[&str] = &[
+        "ballast_info",
+        "ballast_inflight_requests",
+        "ballast_max_concurrency",
+        "ballast_grants_rejected_total",
+        "ballast_requests_total",
+        "ballast_receipts_total",
+        "ballast_receipts_failed_total",
+        "ballast_tokens_total",
+    ];
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        if out.len() >= 64 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(series), Some(val_str)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if series.len() > 160 {
+            continue;
+        }
+        let Ok(val) = val_str.parse::<u64>() else {
+            continue;
+        };
+        let (name, labels_opt) = match series.find('{') {
+            Some(idx) => {
+                let Some(rest) = series[idx + 1..].strip_suffix('}') else {
+                    continue;
+                };
+                (&series[..idx], Some(rest))
+            }
+            None => (series, None),
+        };
+        if !ALLOWED_METRICS.contains(&name) {
+            continue;
+        }
+        if let Some(labels) = labels_opt {
+            if labels.is_empty() {
+                continue;
+            }
+            let mut valid_labels = true;
+            for pair in labels.split(',') {
+                let Some((k, quoted_v)) = pair.split_once('=') else {
+                    valid_labels = false;
+                    break;
+                };
+                let Some(v) = quoted_v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                    valid_labels = false;
+                    break;
+                };
+                if !is_allowlisted_metric_label(k, v) {
+                    valid_labels = false;
+                    break;
+                }
+            }
+            if !valid_labels {
+                continue;
+            }
+        }
+        out.insert(series.to_string(), val);
+    }
+    out
+}
+
+/// Probes a strictly loopback-local Ballast instance (`https://127.0.0.1:8443`) using a single
+/// bounded read of `ballast-loopback.crt` and optional `0o600` `ballast-metrics.token` for
+/// `mpl studio`.
+///
+/// Never disables TLS verification, never uses system proxies, never follows redirects, and
+/// never sends the metrics token to any non-loopback address.
+pub async fn probe_ballast_live(paths: &RuntimePaths, fixtures_only: bool) -> BallastLiveSnapshot {
+    let url = DEFAULT_BALLAST_URL.to_string();
+    let state_dir = if fixtures_only {
+        &paths.ballast_fixtures_dir
+    } else {
+        &paths.ballast_state_dir
+    };
+    let Some(bin) = resolve_ballast_binary(paths).filter(|p| p.is_absolute()) else {
+        return BallastLiveSnapshot {
+            status: "binary_missing".to_string(),
+            reachable: false,
+            url,
+            attestation_verified: false,
+            audience_sha256: None,
+            assurance_tier: None,
+            model_id: None,
+            fips_mode: None,
+            metrics_available: false,
+            metrics_summary: BTreeMap::new(),
+            detail: "Trusted ballast binary not installed; run `mpl ballast install`.".to_string(),
+        };
+    };
+
+    let ca_cert = state_dir.join("ballast-loopback.crt");
+    let Ok(ca_pem_bytes) =
+        read_bounded_regular_file(&ca_cert, "ballast-loopback.crt", MAX_CA_CERT_BYTES)
+    else {
+        return BallastLiveSnapshot {
+            status: "uninitialized".to_string(),
+            reachable: false,
+            url,
+            attestation_verified: false,
+            audience_sha256: None,
+            assurance_tier: None,
+            model_id: None,
+            fips_mode: None,
+            metrics_available: false,
+            metrics_summary: BTreeMap::new(),
+            detail: "Local TLS cert not initialized; run `mpl ballast init-local`.".to_string(),
+        };
+    };
+
+    let attest_res = run_ballast_attest_with_staged_ca(
+        &bin,
+        state_dir,
+        &url,
+        &ca_pem_bytes,
+        None,
+        false,
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+
+    let (audience_sha256, assurance_tier, model_id, fips_mode) = match attest_res {
+        Ok(rep) => {
+            let tier = rep
+                .bundle
+                .get("assurance_tier")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let model = rep
+                .bundle
+                .get("model_id")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let fips = rep.bundle.get("fips_mode").and_then(|v| v.as_bool());
+            (Some(rep.audience_sha256), tier, model, fips)
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let (status, detail) = if msg.contains("connection_refused")
+                || msg.contains("timed out")
+            {
+                (
+                    "offline".to_string(),
+                    "No local Ballast instance responding on https://127.0.0.1:8443.".to_string(),
+                )
+            } else {
+                (
+                    "verification_failed".to_string(),
+                    "Local Ballast probe failed TLS or Ed25519 attestation verification."
+                        .to_string(),
+                )
+            };
+            return BallastLiveSnapshot {
+                status,
+                reachable: false,
+                url,
+                attestation_verified: false,
+                audience_sha256: None,
+                assurance_tier: None,
+                model_id: None,
+                fips_mode: None,
+                metrics_available: false,
+                metrics_summary: BTreeMap::new(),
+                detail,
+            };
+        }
+    };
+
+    // Optional content-free Prometheus metrics scrape using the EXACT same CA bytes and 0o600 token.
+    let mut metrics_available = false;
+    let mut metrics_summary = BTreeMap::new();
+    let token_path = state_dir.join("ballast-metrics.token");
+    if is_private_regular_file(&token_path) {
+        if let Ok(token_file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&token_path)
+        {
+            if let Ok(raw_token) = read_bounded_key_hex(&token_file, "ballast-metrics.token") {
+                let token = Zeroizing::new(raw_token.trim().to_string());
+                if is_lower_hex_64(&token) {
+                    if let Ok(cert) = reqwest::Certificate::from_pem(&ca_pem_bytes) {
+                        if let Ok(client) = reqwest::Client::builder()
+                            .https_only(true)
+                            .no_proxy()
+                            .tls_built_in_root_certs(false)
+                            .add_root_certificate(cert)
+                            .redirect(reqwest::redirect::Policy::none())
+                            .connect_timeout(std::time::Duration::from_millis(1000))
+                            .timeout(std::time::Duration::from_millis(1500))
+                            .build()
+                        {
+                            let metrics_url = format!("{url}/metrics");
+                            if let Ok(mut resp) = client
+                                .get(&metrics_url)
+                                .bearer_auth(token.as_str())
+                                .send()
+                                .await
+                            {
+                                if resp.status().is_success() {
+                                    let mut buf = Vec::new();
+                                    let mut clean_eof = false;
+                                    loop {
+                                        match resp.chunk().await {
+                                            Ok(Some(chunk)) => {
+                                                if buf.len().saturating_add(chunk.len()) > 64 * 1024
+                                                {
+                                                    break;
+                                                }
+                                                buf.extend_from_slice(&chunk);
+                                            }
+                                            Ok(None) => {
+                                                clean_eof = true;
+                                                break;
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    if clean_eof {
+                                        if let Ok(text) = std::str::from_utf8(&buf) {
+                                            metrics_summary = parse_ballast_metrics_summary(text);
+                                            metrics_available = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    BallastLiveSnapshot {
+        status: "ok".to_string(),
+        reachable: true,
+        url,
+        attestation_verified: true,
+        audience_sha256,
+        assurance_tier,
+        model_id,
+        fips_mode,
+        metrics_available,
+        metrics_summary,
+        detail: "Verified live Ed25519 attestation over pinned loopback TLS 1.3.".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2132,5 +3269,135 @@ mod tests {
             "a".repeat(64)
         );
         assert!(parse_sha256sums_entry(&sums, "missing.tar.gz").is_err());
+    }
+
+    #[test]
+    fn decode_base64_standard_32_roundtrips_and_rejects_non_canonical_padding() {
+        let key = [0x42u8; 32];
+        let encoded = encode_base64_standard(&key);
+        assert_eq!(encoded.len(), 44);
+        assert_eq!(decode_base64_standard_32(&encoded).unwrap(), key);
+
+        // Flip a non-zero unused padding bit in char index 42 (last 2 bits must be 0).
+        let mut tampered = encoded.into_bytes();
+        tampered[42] = b'B'; // value 1 has bit 0 set
+        let tampered_str = String::from_utf8(tampered).unwrap();
+        assert!(decode_base64_standard_32(&tampered_str).is_err());
+        assert!(decode_base64_standard_32("short").is_err());
+    }
+
+    #[test]
+    fn validate_ballast_https_url_enforces_https_and_rejects_smuggling() {
+        assert_eq!(
+            validate_ballast_https_url("https://127.0.0.1:8443/").unwrap(),
+            "https://127.0.0.1:8443"
+        );
+        assert!(validate_ballast_https_url("http://127.0.0.1:8443").is_err());
+        assert!(validate_ballast_https_url("https://user@127.0.0.1:8443").is_err());
+        assert!(validate_ballast_https_url("https://127.0.0.1:8443/subpath").is_err());
+        assert!(validate_ballast_https_url("https://127.0.0.1:8443?foo=bar").is_err());
+        assert!(validate_ballast_https_url("https://127.0.0.1:8443#frag").is_err());
+        assert!(validate_ballast_https_url("https://127.0.0.1:8443\\evil").is_err());
+        assert!(validate_ballast_https_url(" https://127.0.0.1:8443").is_err());
+    }
+
+    #[test]
+    fn build_ballast_serve_argv_enforces_loopback_and_wires_local_credentials() {
+        let tmp = tempdir().unwrap();
+        let paths = RuntimePaths::from_root(tmp.path().to_path_buf()).unwrap();
+        let catalog = load_pinned_catalog().unwrap();
+
+        // Install a fake managed ballast executable in <root>/bin/ballast.
+        let bin_dir = paths.root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_ballast = bin_dir.join("ballast");
+        fs::write(&fake_ballast, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&fake_ballast, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Provision local credentials (metrics token, OAGS issuer, loopback TLS cert/key).
+        let init = init_ballast_local(&paths, true).unwrap();
+        if !init.tls_ready {
+            // If openssl is unavailable in test env, create 0o600 placeholder cert/key.
+            fs::write(&init.tls_cert_path, b"dummy-cert").unwrap();
+            fs::set_permissions(&init.tls_cert_path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&init.tls_key_path, b"dummy-key").unwrap();
+            fs::set_permissions(&init.tls_key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Non-loopback listen must fail closed.
+        let non_loopback = BallastServeOptions {
+            listen: "0.0.0.0:8443".parse().unwrap(),
+            backend: BallastBackend::LlamaCpp,
+            tier: AssuranceTier::SovereignLocal,
+            enable_metrics: true,
+            spawn_bin: None,
+            spawn_args: vec![],
+            upstream_loopback: None,
+            fixtures_only: true,
+        };
+        assert!(
+            build_ballast_serve_argv(&catalog, &paths, "keel-sql-warehouse-v1", &non_loopback)
+                .is_err()
+        );
+
+        // Valid loopback serve command wires TLS, OAGS issuer pubkey, and metrics token.
+        let valid = BallastServeOptions {
+            listen: "127.0.0.1:8443".parse().unwrap(),
+            backend: BallastBackend::LlamaCpp,
+            tier: AssuranceTier::SovereignLocal,
+            enable_metrics: true,
+            spawn_bin: None,
+            spawn_args: vec![],
+            upstream_loopback: Some("127.0.0.1:8080".parse().unwrap()),
+            fixtures_only: true,
+        };
+        let (bin, argv) =
+            build_ballast_serve_argv(&catalog, &paths, "keel-sql-warehouse-v1", &valid).unwrap();
+        assert_eq!(bin, fake_ballast);
+        assert!(argv.contains(&"--tls-cert".to_string()));
+        assert!(argv.contains(&"--tls-key".to_string()));
+        assert!(argv.contains(&"--oags-issuer-pubkey".to_string()));
+        assert!(argv.contains(&"--metrics-token-file".to_string()));
+        assert!(argv.contains(&"--allow-loopback-upstream".to_string()));
+        assert!(!argv.contains(&"--upstream-uds".to_string()));
+    }
+
+    #[test]
+    fn parse_ballast_metrics_summary_extracts_only_content_free_ballast_counters() {
+        let sample = "\
+# HELP ballast_requests_total Total inference requests
+# TYPE ballast_requests_total counter
+ballast_requests_total{route=\"chat\",hpke=\"true\"} 42
+ballast_tokens_total{kind=\"prompt\"} 1024
+ballast_inflight_requests 2
+ballast_requests_total{tenant=\"secret-user\"} 99
+ballast_custom_leaked_metric 7
+unrelated_metric 999
+";
+        let summary = parse_ballast_metrics_summary(sample);
+        assert_eq!(
+            summary.get("ballast_requests_total{route=\"chat\",hpke=\"true\"}"),
+            Some(&42)
+        );
+        assert_eq!(
+            summary.get("ballast_tokens_total{kind=\"prompt\"}"),
+            Some(&1024)
+        );
+        assert_eq!(summary.get("ballast_inflight_requests"), Some(&2));
+        assert!(!summary.contains_key("ballast_requests_total{tenant=\"secret-user\"}"));
+        assert!(!summary.contains_key("ballast_custom_leaked_metric"));
+        assert!(!summary.contains_key("unrelated_metric"));
+    }
+
+    #[test]
+    fn ephemeral_secret_file_is_0600_and_removed_on_drop() {
+        let tmp = tempdir().unwrap();
+        let path = {
+            let ef = EphemeralSecretFile::create(tmp.path(), "test-grant", b"secret-data").unwrap();
+            let meta = fs::symlink_metadata(ef.path()).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            ef.path().to_path_buf()
+        };
+        assert!(!path.exists());
     }
 }

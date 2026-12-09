@@ -163,7 +163,7 @@
     }
   }
 
-  function renderBallast(ballast) {
+  function renderBallast(ballast, live) {
     const card = document.getElementById("ballast-card");
     if (!card) return;
     clearEl(card);
@@ -179,10 +179,43 @@
       ? ballast.observed_runtime.observed_ledgers.length
       : 0;
     meta.textContent = `binary=${binStatus} · configfs_tsm=${ballast.observed_runtime.linux_configfs_tsm_available} · ledgers=${ledgerCount} · metrics_token=${ballast.observed_runtime.metrics_token_present} · zero_content_logging=${ballast.expected_capabilities.zero_content_logging} · oags_ed25519=${ballast.expected_capabilities.oags_receipts_ed25519}`;
+
+    const liveEl = document.createElement("div");
+    liveEl.className = "meta";
+    if (live && live.reachable) {
+      const aud = live.audience_sha256 ? `${live.audience_sha256.slice(0, 16)}…` : "none";
+      const metricEntries = live.metrics_summary
+        ? Object.entries(live.metrics_summary).map(([k, v]) => `${k}=${v}`).join(", ")
+        : "";
+      liveEl.textContent = `live=${live.url} · attested=${live.attestation_verified} · tier=${live.assurance_tier || "unknown"} · model=${live.model_id || "unknown"} · fips=${Boolean(live.fips_mode)} · audience=${aud}${metricEntries ? ` · metrics: ${metricEntries}` : ""}`;
+    } else if (live) {
+      liveEl.textContent = `live=${live.status || "offline"} (${live.detail || "not responding"})`;
+    } else {
+      liveEl.textContent = "live=probing…";
+    }
+
+    const refreshBtn = document.createElement("button");
+    refreshBtn.className = "btn";
+    refreshBtn.textContent = "Refresh Live Ballast";
+    refreshBtn.addEventListener("click", async () => {
+      refreshBtn.disabled = true;
+      try {
+        const [freshBallast, freshLive] = await Promise.all([
+          apiFetch("/api/ballast"),
+          apiFetch("/api/ballast/live")
+        ]);
+        renderBallast(freshBallast, freshLive);
+      } catch (err) {
+        liveEl.textContent = `live probe error: ${err.message}`;
+      } finally {
+        refreshBtn.disabled = false;
+      }
+    });
+
     const hint = document.createElement("p");
     hint.className = "muted";
-    hint.textContent = "CLI workflows: `mpl ballast plan <pack> --enable-metrics` · `mpl ballast issue-grant <pack> --audience <sha256>` · `mpl ballast verify-ledger --ledger <path> --pubkey <b64>`";
-    card.append(h3, p, meta, hint);
+    hint.textContent = "CLI workflows: `mpl ballast init-local` · `mpl ballast serve <pack> --enable-metrics` · `mpl ballast attest` · `printf '...' | mpl ballast chat <pack> --prompt-stdin` · `mpl ballast verify-ledger --ledger <path> --pubkey <b64>`";
+    card.append(h3, p, meta, liveEl, refreshBtn, hint);
   }
 
   function renderFips(fips) {
@@ -243,9 +276,14 @@
       apiFetch("/api/fips")
     ]);
     renderCatalog(catalog);
-    renderBallast(ballast);
+    renderBallast(ballast, null);
     renderFips(fips);
     await refreshGrants();
+
+    // Probe live loopback Ballast asynchronously so other panels render immediately.
+    apiFetch("/api/ballast/live")
+      .then((live) => renderBallast(ballast, live))
+      .catch(() => {});
   }
 
   init().catch((err) => setStatus(`Error: ${err.message}`));

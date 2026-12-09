@@ -33,12 +33,14 @@ mpl models list
 # Pull a release-pinned GGUF pack with exact commit SHA and SHA-256 verification
 mpl pull keel-sql-warehouse-v1
 
-# Install SHA-256-verified Ballast v0.6.0, bootstrap local TLS/OAGS/metrics, and inspect serve plans
+# Install SHA-256-verified Ballast v0.6.0, bootstrap local TLS/OAGS/metrics, and run live attested inference
 mpl ballast install
-mpl ballast init-local --fixtures-only
-mpl ballast status --fixtures-only
-mpl ballast plan keel-sql-warehouse-v1 --backend llama-cpp --enable-metrics --fixtures-only
-mpl ballast issue-grant keel-sql-warehouse-v1 --audience <ballast-audience-sha256> --fixtures-only
+mpl ballast init-local
+mpl ballast status
+mpl ballast serve keel-sql-warehouse-v1 --backend llama-cpp --enable-metrics --spawn-bin /abs/path/to/llama-server
+mpl ballast attest
+printf "List tables in the warehouse schema.\n" | mpl ballast chat keel-sql-warehouse-v1 --prompt-stdin
+mpl ballast verify-ledger --ledger ~/.mpl/ballast/receipts-<boot>-<key>.jsonl --pubkey <verifying-key-b64>
 
 # Run a local Pillar 01 + Pillar 02 + Ballast fixture demo (works on 8 GB laptops & WSL2)
 mpl demo --fixtures-only

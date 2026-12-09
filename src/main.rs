@@ -10,8 +10,10 @@ use mpl_oss::academy::{
 };
 use mpl_oss::ballast::{
     generate_serve_plan_with_options, init_ballast_local, install_ballast_release,
-    issue_ballast_oags_grant, profile_status as ballast_status, run_ballast_fixture_demo,
-    run_ballast_verify_ledger, AssuranceTier, BallastBackend, ServePlanOptions,
+    issue_ballast_oags_grant, profile_status as ballast_status, run_ballast_attest,
+    run_ballast_chat, run_ballast_fixture_demo, run_ballast_serve, run_ballast_verify_ledger,
+    AssuranceTier, BallastAttestOptions, BallastBackend, BallastChatOptions, BallastServeOptions,
+    ServePlanOptions, DEFAULT_BALLAST_LISTEN, DEFAULT_BALLAST_URL,
 };
 use mpl_oss::bundle::{export_bundle, import_bundle};
 use mpl_oss::fips::run_fips_check;
@@ -225,6 +227,69 @@ enum BallastAction {
         expected_min_seq: Option<u64>,
         #[arg(long)]
         expected_head_sha256: Option<String>,
+    },
+    /// Launch a loopback-only local Ballast proxy wired to `init-local` TLS, OAGS issuer, and optional metrics
+    Serve {
+        pack_id: String,
+        #[arg(long, default_value = DEFAULT_BALLAST_LISTEN)]
+        listen: std::net::SocketAddr,
+        #[arg(long, value_enum, default_value = "llama-cpp")]
+        backend: CliBallastBackend,
+        #[arg(long, value_enum, default_value = "sovereign-local")]
+        tier: CliAssuranceTier,
+        #[arg(long)]
+        enable_metrics: bool,
+        #[arg(long)]
+        spawn_bin: Option<PathBuf>,
+        #[arg(long, allow_hyphen_values = true)]
+        spawn_arg: Vec<String>,
+        #[arg(long)]
+        upstream_loopback: Option<std::net::SocketAddr>,
+        #[arg(long)]
+        fixtures_only: bool,
+    },
+    /// Fetch and verify live Ballast Ed25519 attestation over pinned TLS 1.3 and print derived audience SHA-256
+    Attest {
+        #[arg(long, default_value = DEFAULT_BALLAST_URL)]
+        url: String,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        pin_spki: Option<String>,
+        #[arg(long)]
+        require_hpke: bool,
+        #[arg(long)]
+        fixtures_only: bool,
+    },
+    /// Attest, mint a short-lived Ed25519 OAGS grant, and run a verified chat request against Ballast
+    Chat {
+        pack_id: String,
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
+        #[arg(long)]
+        prompt_stdin: bool,
+        #[arg(long)]
+        system_file: Option<PathBuf>,
+        #[arg(long, default_value = DEFAULT_BALLAST_URL)]
+        url: String,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        pin_spki: Option<String>,
+        #[arg(long)]
+        max_tokens: Option<u32>,
+        #[arg(long)]
+        stream: bool,
+        #[arg(long)]
+        plaintext: bool,
+        #[arg(long, default_value = "local-dev")]
+        tenant_id: String,
+        #[arg(long, value_enum, default_value = "sovereign-local")]
+        min_tier: CliAssuranceTier,
+        #[arg(long, default_value_t = 120)]
+        timeout_secs: u64,
+        #[arg(long)]
+        fixtures_only: bool,
     },
 }
 
@@ -502,6 +567,92 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     expected_head_sha256.as_deref(),
                 )?;
                 println!("{}", serde_json::to_string_pretty(&summary)?);
+            }
+            BallastAction::Serve {
+                pack_id,
+                listen,
+                backend,
+                tier,
+                enable_metrics,
+                spawn_bin,
+                spawn_arg,
+                upstream_loopback,
+                fixtures_only,
+            } => {
+                run_ballast_serve(
+                    &catalog,
+                    &paths,
+                    &pack_id,
+                    &BallastServeOptions {
+                        listen,
+                        backend: backend.into(),
+                        tier: tier.into(),
+                        enable_metrics,
+                        spawn_bin,
+                        spawn_args: spawn_arg,
+                        upstream_loopback,
+                        fixtures_only,
+                    },
+                )
+                .await?;
+            }
+            BallastAction::Attest {
+                url,
+                ca_cert,
+                pin_spki,
+                require_hpke,
+                fixtures_only,
+            } => {
+                let report = run_ballast_attest(
+                    &paths,
+                    &BallastAttestOptions {
+                        url,
+                        ca_cert,
+                        pin_spki,
+                        require_hpke,
+                        fixtures_only,
+                    },
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            BallastAction::Chat {
+                pack_id,
+                prompt_file,
+                prompt_stdin,
+                system_file,
+                url,
+                ca_cert,
+                pin_spki,
+                max_tokens,
+                stream,
+                plaintext,
+                tenant_id,
+                min_tier,
+                timeout_secs,
+                fixtures_only,
+            } => {
+                run_ballast_chat(
+                    &catalog,
+                    &paths,
+                    &BallastChatOptions {
+                        pack_id,
+                        prompt_file,
+                        prompt_stdin,
+                        system_file,
+                        url,
+                        ca_cert,
+                        pin_spki,
+                        max_tokens,
+                        stream,
+                        plaintext,
+                        tenant_id,
+                        min_tier: min_tier.into(),
+                        timeout_secs,
+                        fixtures_only,
+                    },
+                )
+                .await?;
             }
         },
         Commands::Auth { action } => match action {
