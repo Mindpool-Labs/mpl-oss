@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "lock_version": "1.1.0",
+  "lock_version": "1.2.0",
   "components": [
     {
       "id": "bowline",
@@ -38,9 +38,9 @@
       "id": "ballast",
       "pillar": "inference",
       "repo": "https://github.com/Mindpool-Labs/ballast",
-      "version": "v0.4.0",
+      "version": "v0.5.0",
       "license": "Apache-2.0",
-      "role": "Attested, zero-content-logging Rust inference boundary for vLLM, SGLang, MLX, and llama.cpp"
+      "role": "Attested, zero-content-logging Rust inference boundary for vLLM, SGLang, MLX, and llama.cpp (verify-ledger, operator /metrics, structured outputs, --spawn-bin)"
     },
     {
       "id": "mindpool-fips",

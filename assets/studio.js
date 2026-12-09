@@ -175,8 +175,14 @@
     const meta = document.createElement("div");
     meta.className = "meta";
     const binStatus = ballast.observed_runtime.ballast_binary_path || "not installed at trusted path";
-    meta.textContent = `binary=${binStatus} · configfs_tsm=${ballast.observed_runtime.linux_configfs_tsm_available} · zero_content_logging=${ballast.expected_capabilities.zero_content_logging} · oags_ed25519=${ballast.expected_capabilities.oags_receipts_ed25519}`;
-    card.append(h3, p, meta);
+    const ledgerCount = Array.isArray(ballast.observed_runtime.observed_ledgers)
+      ? ballast.observed_runtime.observed_ledgers.length
+      : 0;
+    meta.textContent = `binary=${binStatus} · configfs_tsm=${ballast.observed_runtime.linux_configfs_tsm_available} · ledgers=${ledgerCount} · metrics_token=${ballast.observed_runtime.metrics_token_present} · zero_content_logging=${ballast.expected_capabilities.zero_content_logging} · oags_ed25519=${ballast.expected_capabilities.oags_receipts_ed25519}`;
+    const hint = document.createElement("p");
+    hint.className = "muted";
+    hint.textContent = "CLI workflows: `mpl ballast plan <pack> --enable-metrics` · `mpl ballast issue-grant <pack> --audience <sha256>` · `mpl ballast verify-ledger --ledger <path> --pubkey <b64>`";
+    card.append(h3, p, meta, hint);
   }
 
   function renderFips(fips) {

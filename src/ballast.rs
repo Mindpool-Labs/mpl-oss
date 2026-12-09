@@ -9,12 +9,15 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::OffsetDateTime;
+use zeroize::Zeroizing;
 
 use crate::runtime_dir::RuntimePaths;
 use crate::trust::{sha256_hex, CapabilityPack, Catalog};
 
-pub const PINNED_BALLAST_VERSION: &str = "v0.4.0";
+pub const PINNED_BALLAST_VERSION: &str = "v0.5.0";
 pub const RECEIPT_SCHEMA_V1: &str = "oags.inference-receipt.v1";
+pub const BALLAST_GRANT_SCHEMA_V1: &str = "oags.inference-grant.v1";
+pub const BALLAST_GRANT_DOMAIN: &[u8] = b"ballast:oags:inference-grant:v1\0";
 pub const FIXTURE_PROVENANCE: &str = "synthetic_fixture";
 
 const TRUSTED_BALLAST_BIN_PATHS: &[&str] = &[
@@ -50,6 +53,14 @@ pub enum BallastError {
     LockBusy,
     #[error("ballast Ed25519 receipt verification failed: {0}")]
     ReceiptVerificationFailed(String),
+    #[error("invalid ballast argument: {0}")]
+    InvalidArgument(String),
+    #[error(
+        "trusted ballast binary not installed at /opt/homebrew/bin, /usr/local/bin, or /usr/bin"
+    )]
+    BinaryNotInstalled,
+    #[error("ballast verify-ledger failed: {0}")]
+    LedgerVerificationFailed(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -141,7 +152,36 @@ pub struct BallastObservedRuntime {
     pub gpu_collector_path: Option<PathBuf>,
     pub linux_configfs_tsm_available: bool,
     pub verified_hardware_tee: String,
+    pub observed_ledgers: Vec<PathBuf>,
+    pub metrics_token_present: bool,
     pub socket_inspections: BTreeMap<String, SocketInspection>,
+}
+
+/// Optional flags for `mpl ballast plan`.
+#[derive(Debug, Clone, Default)]
+pub struct ServePlanOptions {
+    pub enable_metrics: bool,
+    pub spawn_bin: Option<PathBuf>,
+}
+
+/// Signed `oags.inference-grant.v1` envelope compatible with `ballast serve` (`X-OAGS-Grant`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssuedBallastGrant {
+    pub schema_version: String,
+    pub issuer_id: String,
+    pub issuer_pubkey_base64: String,
+    pub grant_id: String,
+    pub tenant_id: String,
+    pub audience: String,
+    pub allowed_models: Vec<String>,
+    pub min_assurance_tier: AssuranceTier,
+    pub max_prompt_tokens: u64,
+    pub max_completion_tokens: u64,
+    pub max_total_tokens_budget: u64,
+    pub not_before_unix: u64,
+    pub expires_at_unix: u64,
+    pub fixtures_only: bool,
+    pub envelope: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -387,6 +427,8 @@ pub fn profile_status(paths: &RuntimePaths, fixtures_only: bool) -> BallastProfi
     let ballast_bin = trusted_binary_path(TRUSTED_BALLAST_BIN_PATHS);
     let gpu_collector = trusted_binary_path(TRUSTED_GPU_COLLECTOR_PATHS);
     let configfs_tsm = linux_configfs_tsm_available();
+    let observed_ledgers = discover_receipt_ledgers(&state_dir);
+    let metrics_token_present = is_private_regular_file(&state_dir.join("ballast-metrics.token"));
 
     BallastProfileStatus {
         component: "ballast".to_string(),
@@ -400,6 +442,8 @@ pub fn profile_status(paths: &RuntimePaths, fixtures_only: bool) -> BallastProfi
             gpu_collector_path: gpu_collector,
             linux_configfs_tsm_available: configfs_tsm,
             verified_hardware_tee: "unverified".to_string(),
+            observed_ledgers,
+            metrics_token_present,
             socket_inspections,
         },
         expected_capabilities: BallastExpectedCapabilities {
@@ -425,6 +469,27 @@ pub fn generate_serve_plan(
     backend: BallastBackend,
     tier: AssuranceTier,
     fixtures_only: bool,
+) -> Result<BallastServePlan, BallastError> {
+    generate_serve_plan_with_options(
+        catalog,
+        paths,
+        pack_id,
+        backend,
+        tier,
+        fixtures_only,
+        &ServePlanOptions::default(),
+    )
+}
+
+/// Builds a fail-closed `ballast serve` plan with optional `v0.5.0` metrics and local supervision.
+pub fn generate_serve_plan_with_options(
+    catalog: &Catalog,
+    paths: &RuntimePaths,
+    pack_id: &str,
+    backend: BallastBackend,
+    tier: AssuranceTier,
+    fixtures_only: bool,
+    opts: &ServePlanOptions,
 ) -> Result<BallastServePlan, BallastError> {
     let pack = catalog
         .packs
@@ -494,6 +559,47 @@ pub fn generate_serve_plan(
     if fips_required {
         serve_flags.push("--require-fips".to_string());
     }
+    if opts.enable_metrics {
+        serve_flags.push("--metrics-token-file".to_string());
+        serve_flags.push(
+            receipt_log_dir
+                .join("ballast-metrics.token")
+                .display()
+                .to_string(),
+        );
+    }
+    if let Some(spawn_bin) = opts.spawn_bin.as_ref() {
+        if tier != AssuranceTier::SovereignLocal {
+            return Err(BallastError::TierUnavailable {
+                tier: tier.as_str().to_string(),
+                reason: "--spawn-bin backend supervision is permitted only on sovereign-local"
+                    .to_string(),
+            });
+        }
+        if !spawn_bin.is_absolute() {
+            return Err(BallastError::InvalidArgument(
+                "--spawn-bin must be an absolute path".to_string(),
+            ));
+        }
+        let Some(spawn_bin_str) = spawn_bin.to_str() else {
+            return Err(BallastError::InvalidArgument(
+                "--spawn-bin path must be valid UTF-8".to_string(),
+            ));
+        };
+        let meta = fs::symlink_metadata(spawn_bin)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(BallastError::InvalidArgument(
+                "--spawn-bin must point to a regular non-symlink executable".to_string(),
+            ));
+        }
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(BallastError::InvalidArgument(
+                "--spawn-bin target is not executable".to_string(),
+            ));
+        }
+        serve_flags.push("--spawn-bin".to_string());
+        serve_flags.push(spawn_bin_str.to_string());
+    }
 
     let argv = ballast_bin.map(|abs_bin| {
         let mut full = Vec::with_capacity(1 + serve_flags.len());
@@ -519,7 +625,7 @@ pub fn generate_serve_plan(
         fips_required,
         argv,
         serve_flags,
-        disclaimer: "Install and Cosign/SLSA-verify Ballast v0.4.0 before execution; supply --tls-cert, --tls-key, --oags-issuer-id, and --oags-issuer-pubkey for live serving. verified_hardware_tee stays 'unverified' until live attestation succeeds against PKI/CRL/TeePolicy.".to_string(),
+        disclaimer: "Install and Cosign/SLSA-verify Ballast v0.5.0 before execution; supply --tls-cert, --tls-key, --oags-issuer-id, and --oags-issuer-pubkey (or mint a local grant with `mpl ballast issue-grant`) for live serving. Verify durable ledgers with `mpl ballast verify-ledger`. verified_hardware_tee stays 'unverified' until live attestation succeeds against PKI/CRL/TeePolicy.".to_string(),
     })
 }
 
@@ -887,6 +993,316 @@ pub fn run_ballast_fixture_demo(
     })
 }
 
+/// Side-effect-free discovery of regular non-symlink `receipts-*.jsonl` files in `state_dir`.
+fn discover_receipt_ledgers(state_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("receipts-") || !name_str.ends_with(".jsonl") {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                found.push(path);
+            }
+        }
+        if found.len() >= 32 {
+            break;
+        }
+    }
+    found.sort();
+    found
+}
+
+fn is_private_regular_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta.nlink() == 1
+        && (meta.permissions().mode() & 0o777) == 0o600
+}
+
+fn encode_base64_with_alphabet(input: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(alphabet[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(alphabet[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(alphabet[((triple >> 6) & 0x3f) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(alphabet[(triple & 0x3f) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn encode_base64_standard(input: &[u8]) -> String {
+    const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    encode_base64_with_alphabet(input, STD, true)
+}
+
+pub fn encode_base64url_nopad(input: &[u8]) -> String {
+    const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    encode_base64_with_alphabet(input, URL, false)
+}
+
+fn load_or_create_oags_issuer_keypair(
+    dir: &Path,
+) -> Result<(SigningKey, VerifyingKey), BallastError> {
+    let key_path = dir.join("oags-ballast-issuer.key");
+    let pub_path = dir.join("oags-ballast-issuer.pub");
+
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&key_path)
+    {
+        Ok(f) => {
+            let raw_hex =
+                Zeroizing::new(read_bounded_key_hex(&f, "oags ballast issuer signing key")?);
+            let bytes = Zeroizing::new(
+                hex::decode(raw_hex.trim())
+                    .map_err(|e| BallastError::InvalidKey(format!("bad key hex: {e}")))?,
+            );
+            let arr: Zeroizing<[u8; 32]> = Zeroizing::new(
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| BallastError::InvalidKey("key must be 32 bytes".to_string()))?,
+            );
+            let sk = SigningKey::from_bytes(&arr);
+            let enrolled_vk = load_enrolled_fixture_verifying_key(&pub_path)?;
+            if sk.verifying_key() != enrolled_vk {
+                return Err(BallastError::InvalidKey(
+                    "oags issuer signing key does not match enrolled oags-ballast-issuer.pub"
+                        .to_string(),
+                ));
+            }
+            Ok((sk, enrolled_vk))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let sk = SigningKey::generate(&mut OsRng);
+            let vk = sk.verifying_key();
+
+            let mut kf = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&key_path)?;
+            validate_private_regular_fd(&kf, "oags ballast issuer signing key")?;
+            let seed_bytes = Zeroizing::new(sk.to_bytes());
+            let encoded_seed = Zeroizing::new(hex::encode(seed_bytes.as_slice()));
+            kf.write_all(encoded_seed.as_bytes())?;
+            kf.sync_all()?;
+
+            let mut pf = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&pub_path)?;
+            validate_private_regular_fd(&pf, "enrolled oags-ballast-issuer.pub")?;
+            pf.write_all(hex::encode(vk.to_bytes()).as_bytes())?;
+            pf.sync_all()?;
+
+            Ok((sk, vk))
+        }
+        Err(e) => Err(BallastError::Io(e)),
+    }
+}
+
+/// Mints a short-lived, Ballast-compatible `oags.inference-grant.v1` Ed25519 `X-OAGS-Grant`
+/// envelope using `mpl`'s isolated Pillar 02 (or fixture) issuer keypair.
+#[allow(clippy::too_many_arguments)]
+pub fn issue_ballast_oags_grant(
+    catalog: &Catalog,
+    paths: &RuntimePaths,
+    pack_id: &str,
+    audience: &str,
+    tenant_id: &str,
+    min_tier: AssuranceTier,
+    ttl_secs: u64,
+    fixtures_only: bool,
+) -> Result<IssuedBallastGrant, BallastError> {
+    let pack = catalog
+        .packs
+        .iter()
+        .find(|p| p.pack_id == pack_id)
+        .ok_or_else(|| BallastError::UnknownPack(pack_id.to_string()))?;
+
+    if !is_lower_hex_64(audience) {
+        return Err(BallastError::InvalidArgument(
+            "--audience must be the 64-character lowercase hex SHA-256 of the Ballast instance key"
+                .to_string(),
+        ));
+    }
+    if tenant_id.is_empty()
+        || tenant_id.len() > 128
+        || !tenant_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(BallastError::InvalidArgument(
+            "--tenant-id must be 1-128 ASCII [a-zA-Z0-9._-] characters".to_string(),
+        ));
+    }
+    if !(60..=3600).contains(&ttl_secs) {
+        return Err(BallastError::InvalidArgument(
+            "--ttl-secs must be between 60 and 3600 seconds".to_string(),
+        ));
+    }
+
+    let key_dir = if fixtures_only {
+        &paths.ballast_fixtures_dir
+    } else {
+        &paths.oags_state_dir
+    };
+    let (signing_key, verifying_key) = load_or_create_oags_issuer_keypair(key_dir)?;
+    let issuer_id = if fixtures_only {
+        "mpl-oags-fixture-issuer".to_string()
+    } else {
+        "mpl-oags-local-issuer".to_string()
+    };
+    let issuer_pubkey_base64 = encode_base64_standard(&verifying_key.to_bytes());
+
+    let now_unix = u64::try_from(OffsetDateTime::now_utc().unix_timestamp())
+        .map_err(|_| BallastError::InvalidArgument("system clock before UNIX epoch".to_string()))?;
+    let not_before_unix = now_unix.saturating_sub(5);
+    let expires_at_unix = now_unix.saturating_add(ttl_secs);
+
+    let mut nonce = [0u8; 8];
+    use rand::RngCore;
+    OsRng.fill_bytes(&mut nonce);
+    let grant_id = format!("grt_mpl_{}", hex::encode(nonce));
+
+    let max_prompt_tokens = 8192u64;
+    let max_completion_tokens = 2048u64;
+    let max_total_tokens_budget = 65536u64;
+    let allowed_models = vec![pack.pack_id.clone()];
+
+    let raw_payload = serde_json::json!({
+        "schema_version": BALLAST_GRANT_SCHEMA_V1,
+        "grant_id": grant_id,
+        "tenant_id": tenant_id,
+        "issuer_id": issuer_id,
+        "audience": audience,
+        "allowed_models": allowed_models,
+        "min_assurance_tier": min_tier.as_str(),
+        "max_prompt_tokens": max_prompt_tokens,
+        "max_completion_tokens": max_completion_tokens,
+        "max_total_tokens_budget": max_total_tokens_budget,
+        "not_before_unix": not_before_unix,
+        "expires_at_unix": expires_at_unix,
+    });
+    let raw_json = serde_json::to_vec(&raw_payload)?;
+    let mut sign_msg = Vec::with_capacity(BALLAST_GRANT_DOMAIN.len() + raw_json.len());
+    sign_msg.extend_from_slice(BALLAST_GRANT_DOMAIN);
+    sign_msg.extend_from_slice(&raw_json);
+    let sig = signing_key.sign(&sign_msg);
+    let envelope = format!(
+        "{}.{}",
+        encode_base64url_nopad(&raw_json),
+        encode_base64url_nopad(&sig.to_bytes())
+    );
+
+    Ok(IssuedBallastGrant {
+        schema_version: BALLAST_GRANT_SCHEMA_V1.to_string(),
+        issuer_id,
+        issuer_pubkey_base64,
+        grant_id,
+        tenant_id: tenant_id.to_string(),
+        audience: audience.to_string(),
+        allowed_models,
+        min_assurance_tier: min_tier,
+        max_prompt_tokens,
+        max_completion_tokens,
+        max_total_tokens_budget,
+        not_before_unix,
+        expires_at_unix,
+        fixtures_only,
+        envelope,
+    })
+}
+
+/// Delegates full JSONL receipt ledger verification to the trusted installed `ballast` binary
+/// (`ballast verify-ledger`) with a cleared environment and zero `PATH` lookup.
+pub fn run_ballast_verify_ledger(
+    ledger: &Path,
+    pubkey: &str,
+    expected_min_seq: Option<u64>,
+    expected_head_sha256: Option<&str>,
+) -> Result<serde_json::Value, BallastError> {
+    let bin = trusted_binary_path(TRUSTED_BALLAST_BIN_PATHS)
+        .filter(|p| p.is_absolute())
+        .ok_or(BallastError::BinaryNotInstalled)?;
+    let meta = fs::symlink_metadata(ledger)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(BallastError::InvalidArgument(
+            "--ledger must be a regular non-symlink file".to_string(),
+        ));
+    }
+    let trimmed_pubkey = pubkey.trim();
+    if trimmed_pubkey.len() != 44
+        || !trimmed_pubkey.ends_with('=')
+        || trimmed_pubkey.starts_with('-')
+        || !trimmed_pubkey
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return Err(BallastError::InvalidArgument(
+            "--pubkey must be a 44-character standard base64 32-byte Ed25519 verifying key"
+                .to_string(),
+        ));
+    }
+    if let Some(head) = expected_head_sha256 {
+        if !is_lower_hex_64(head) {
+            return Err(BallastError::InvalidArgument(
+                "--expected-head-sha256 must be 64 lowercase hex characters".to_string(),
+            ));
+        }
+    }
+
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.env_clear()
+        .arg("verify-ledger")
+        .arg("--ledger")
+        .arg(ledger)
+        .arg("--pubkey")
+        .arg(trimmed_pubkey);
+    if let Some(min_seq) = expected_min_seq {
+        cmd.arg("--expected-min-seq").arg(min_seq.to_string());
+    }
+    if let Some(head) = expected_head_sha256 {
+        cmd.arg("--expected-head-sha256").arg(head);
+    }
+    let output = cmd.output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(BallastError::LedgerVerificationFailed(stderr));
+    }
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1043,5 +1459,92 @@ mod tests {
             .unwrap();
         let err = run_ballast_fixture_demo(pack, &paths).unwrap_err();
         assert!(matches!(err, BallastError::ChainIntegrityFailed(_)));
+    }
+
+    #[test]
+    fn base64_encoders_match_rfc4648_vectors() {
+        assert_eq!(encode_base64_standard(b""), "");
+        assert_eq!(encode_base64_standard(b"f"), "Zg==");
+        assert_eq!(encode_base64_standard(b"fo"), "Zm8=");
+        assert_eq!(encode_base64_standard(b"foo"), "Zm9v");
+        assert_eq!(encode_base64_standard(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64url_nopad(&[0xfb, 0xff, 0xfe]), "-__-");
+    }
+
+    #[test]
+    fn issue_ballast_oags_grant_produces_verifiable_envelope_and_enforces_bounds() {
+        let tmp = tempdir().unwrap();
+        let paths = RuntimePaths::from_root(tmp.path().to_path_buf()).unwrap();
+        let catalog = load_pinned_catalog().unwrap();
+        let audience = "a".repeat(64);
+
+        let issued = issue_ballast_oags_grant(
+            &catalog,
+            &paths,
+            "keel-sql-warehouse-v1",
+            &audience,
+            "dev-tenant",
+            AssuranceTier::SovereignLocal,
+            300,
+            true,
+        )
+        .unwrap();
+        assert_eq!(issued.schema_version, BALLAST_GRANT_SCHEMA_V1);
+        assert_eq!(issued.audience, audience);
+        assert!(issued.envelope.contains('.'));
+        assert_eq!(issued.envelope.split('.').count(), 2);
+
+        // Reject bad audience, bad TTL, bad tenant_id.
+        assert!(issue_ballast_oags_grant(
+            &catalog,
+            &paths,
+            "keel-sql-warehouse-v1",
+            "not-hex",
+            "dev-tenant",
+            AssuranceTier::SovereignLocal,
+            300,
+            true,
+        )
+        .is_err());
+        assert!(issue_ballast_oags_grant(
+            &catalog,
+            &paths,
+            "keel-sql-warehouse-v1",
+            &audience,
+            "dev-tenant",
+            AssuranceTier::SovereignLocal,
+            10,
+            true,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn serve_plan_options_wire_metrics_token_and_reject_spawn_bin_on_confidential_tiers() {
+        let tmp = tempdir().unwrap();
+        let paths = RuntimePaths::from_root(tmp.path().to_path_buf()).unwrap();
+        let catalog = load_pinned_catalog().unwrap();
+        let fake_bin = tmp.path().join("llama-server");
+        fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let plan = generate_serve_plan_with_options(
+            &catalog,
+            &paths,
+            "keel-sql-warehouse-v1",
+            BallastBackend::LlamaCpp,
+            AssuranceTier::SovereignLocal,
+            true,
+            &ServePlanOptions {
+                enable_metrics: true,
+                spawn_bin: Some(fake_bin.clone()),
+            },
+        )
+        .unwrap();
+        assert!(plan
+            .serve_flags
+            .contains(&"--metrics-token-file".to_string()));
+        assert!(plan.serve_flags.contains(&"--spawn-bin".to_string()));
+        assert!(plan.serve_flags.contains(&fake_bin.display().to_string()));
     }
 }

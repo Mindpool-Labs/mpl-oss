@@ -9,8 +9,9 @@ use mpl_oss::academy::{
     submit_lab_verification, DEFAULT_ACADEMY_BASE_URL,
 };
 use mpl_oss::ballast::{
-    generate_serve_plan, profile_status as ballast_status, run_ballast_fixture_demo, AssuranceTier,
-    BallastBackend,
+    generate_serve_plan_with_options, issue_ballast_oags_grant, profile_status as ballast_status,
+    run_ballast_fixture_demo, run_ballast_verify_ledger, AssuranceTier, BallastBackend,
+    ServePlanOptions,
 };
 use mpl_oss::bundle::{export_bundle, import_bundle};
 use mpl_oss::fips::run_fips_check;
@@ -114,7 +115,7 @@ enum Commands {
     },
     /// Report local mindpool-fips build & cryptographic readiness
     FipsCheck,
-    /// Inspect Ballast v0.4.0 attested inference plane status and fail-closed serve plans
+    /// Inspect Ballast v0.5.0 attested inference plane status, serve plans, grants, and ledgers
     Ballast {
         #[command(subcommand)]
         action: BallastAction,
@@ -166,7 +167,7 @@ enum BundleAction {
 
 #[derive(Debug, Subcommand)]
 enum BallastAction {
-    /// Inspect Ballast v0.4.0 binary, 0o600 UDS, and hardware TEE assurance readiness
+    /// Inspect Ballast v0.5.0 binary, 0o600 UDS, observed ledgers, and hardware TEE readiness
     Status {
         #[arg(long)]
         fixtures_only: bool,
@@ -179,7 +180,37 @@ enum BallastAction {
         #[arg(long, value_enum, default_value = "sovereign-local")]
         tier: CliAssuranceTier,
         #[arg(long)]
+        enable_metrics: bool,
+        #[arg(long)]
+        spawn_bin: Option<PathBuf>,
+        #[arg(long)]
         fixtures_only: bool,
+    },
+    /// Mint a short-lived, Ballast-compatible Ed25519 `X-OAGS-Grant` envelope
+    IssueGrant {
+        pack_id: String,
+        /// 64-character lowercase hex SHA-256 of the Ballast instance Ed25519 key
+        #[arg(long)]
+        audience: String,
+        #[arg(long, default_value = "local-dev")]
+        tenant_id: String,
+        #[arg(long, value_enum, default_value = "sovereign-local")]
+        min_tier: CliAssuranceTier,
+        #[arg(long, default_value_t = 300)]
+        ttl_secs: u64,
+        #[arg(long)]
+        fixtures_only: bool,
+    },
+    /// Verify a durable Ballast JSONL receipt ledger via the trusted installed `ballast` binary
+    VerifyLedger {
+        #[arg(long)]
+        ledger: PathBuf,
+        #[arg(long)]
+        pubkey: String,
+        #[arg(long)]
+        expected_min_seq: Option<u64>,
+        #[arg(long)]
+        expected_head_sha256: Option<String>,
     },
 }
 
@@ -387,17 +418,57 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 pack_id,
                 backend,
                 tier,
+                enable_metrics,
+                spawn_bin,
                 fixtures_only,
             } => {
-                let plan = generate_serve_plan(
+                let plan = generate_serve_plan_with_options(
                     &catalog,
                     &paths,
                     &pack_id,
                     backend.into(),
                     tier.into(),
                     fixtures_only,
+                    &ServePlanOptions {
+                        enable_metrics,
+                        spawn_bin,
+                    },
                 )?;
                 println!("{}", serde_json::to_string_pretty(&plan)?);
+            }
+            BallastAction::IssueGrant {
+                pack_id,
+                audience,
+                tenant_id,
+                min_tier,
+                ttl_secs,
+                fixtures_only,
+            } => {
+                let grant = issue_ballast_oags_grant(
+                    &catalog,
+                    &paths,
+                    &pack_id,
+                    &audience,
+                    &tenant_id,
+                    min_tier.into(),
+                    ttl_secs,
+                    fixtures_only,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&grant)?);
+            }
+            BallastAction::VerifyLedger {
+                ledger,
+                pubkey,
+                expected_min_seq,
+                expected_head_sha256,
+            } => {
+                let summary = run_ballast_verify_ledger(
+                    &ledger,
+                    &pubkey,
+                    expected_min_seq,
+                    expected_head_sha256.as_deref(),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
             }
         },
         Commands::Auth { action } => match action {
