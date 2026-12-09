@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use crate::runtime_dir::RuntimePaths;
 use crate::trust::{sha256_hex, CapabilityPack, Catalog};
 
-pub const PINNED_BALLAST_VERSION: &str = "v0.6.0";
+pub const PINNED_BALLAST_VERSION: &str = "v0.8.1";
 pub const DEFAULT_BALLAST_LISTEN: &str = "127.0.0.1:8443";
 pub const DEFAULT_BALLAST_URL: &str = "https://127.0.0.1:8443";
 pub const RECEIPT_SCHEMA_V1: &str = "oags.inference-receipt.v1";
@@ -304,7 +304,7 @@ const TRUSTED_OPENSSL_PATHS: &[&str] = &[
     "/usr/local/bin/openssl",
 ];
 
-/// Release-pinned SHA-256 digests for Ballast `v0.6.0` binaries (updated per release).
+/// Release-pinned SHA-256 digests for Ballast `v0.8.1` binaries (updated per release).
 /// When installing the default pinned version without `--expected-sha256`, the installer
 /// verifies the downloaded tarball strictly against these compiled-in digests rather than
 /// trusting an unpinned remote `SHA256SUMS` file.
@@ -319,13 +319,13 @@ pub fn pinned_release_tarball_sha256(target: &str) -> Option<&'static str> {
 }
 
 const PINNED_BALLAST_SHA256_DARWIN_ARM64: &str =
-    "fb730fc445b043ac352dce8e8921c82e9f439b24af3dcb6b98f352b4e1ab6ee6";
+    "d4c3e77a4c17f37eccf406c42b2bffa5c7f7148dec87eab8500a09a61f7c866f";
 const PINNED_BALLAST_SHA256_LINUX_X86_64: &str =
-    "2b2f0f5c55c5bea2b0dba39d4fc9c6926a9df820541fa5df00d13242e2933b99";
+    "8945f5445e437fbc2a65b33f2a7fefa2b208a6a132953e1b36f5fd1fbcccf30d";
 const PINNED_BALLAST_SHA256_LINUX_X86_64_FIPS: &str =
-    "a687fd01ae2d5db8e3f617e1fd3bfced013932ca490e55d9109ec6c27e26f52a";
+    "ba34cd9efddb4a782a8c980b3b15fa7f7188b65db905e8d90cfbf7d764c69b6a";
 const PINNED_BALLAST_SHA256_LINUX_AARCH64: &str =
-    "c55333a508e86f70af72f5f67bf85d7c659d3b20f1bd569aae80127a620b56b4";
+    "2a741a32ec567c71507493ac579a2dc212151834124b6b3dd82cf9b343f85977";
 
 const MAX_RELEASE_TARBALL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -696,7 +696,7 @@ pub fn generate_serve_plan_with_options(
         fips_required,
         argv,
         serve_flags,
-        disclaimer: "Install and Cosign/SLSA-verify Ballast v0.6.0 (`mpl ballast install`) and bootstrap local credentials (`mpl ballast init-local`) before execution; mint local grants with `mpl ballast issue-grant` and verify durable ledgers with `mpl ballast verify-ledger`. verified_hardware_tee stays 'unverified' until live attestation succeeds against PKI/CRL/TeePolicy.".to_string(),
+        disclaimer: "Install and Cosign/SLSA-verify Ballast v0.8.1 (`mpl ballast install`) and bootstrap local credentials (`mpl ballast init-local`) before execution; launch with `mpl ballast serve`, attest with `mpl ballast attest`, send verified requests with `mpl ballast chat`, and audit ledgers with `mpl ballast verify-ledger`. verified_hardware_tee stays 'unverified' until live attestation succeeds against PKI/CRL/TeePolicy.".to_string(),
     })
 }
 

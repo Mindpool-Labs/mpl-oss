@@ -15,11 +15,13 @@ Mindpool's Sovereign AI infrastructure locally on hardware you own.
   `task-runtime` (`v0.2.1`) running in a separate `0o700` state directory with its own `0o600`
   Unix socket, CLI approvals (`mpl approve`), and Ed25519 evidence verification.
 - **Attested Inference Boundary (`--profile ballast` / `mpl ballast`):**
-  `ballast` (`v0.6.0`, Apache-2.0) wraps unmodified `vLLM`, `SGLang`, `MLX`, and `llama.cpp`
+  `ballast` (`v0.8.1`, Apache-2.0) wraps unmodified `vLLM`, `SGLang`, `MLX`, and `llama.cpp`
   backends over `0o600` Unix sockets in an isolated `0o700` state directory — enforcing 3
   fail-closed assurance tiers (`sovereign-local`, `confidential-cpu`, `confidential-gpu`),
-  RFC 9180 HPKE encryption, OpenAI tool calling, structured outputs, operator-authenticated
-  `/metrics`, content-free OIPS locality signals, and Ed25519 OAGS receipts (`ballast verify-ledger`).
+  RFC 9180 HPKE encryption, OpenAI `/v1/responses` & tool calling, structured outputs, weight
+  manifests & compliance evidence bundles (`hash-weights`, `export-evidence`, `verify-evidence`),
+  NVIDIA Confidential Computing GPU collector adapter, operator-authenticated `/metrics`,
+  content-free OIPS locality signals, and Ed25519 OAGS receipts (`ballast verify-ledger`).
 - **Low-RAM / WSL2 Mode (`--fixtures-only`):**
   Run Pillar 01 demos, Pillar 02 governance flows, and `mpl studio` using bundled synthetic
   fixtures without downloading 4–8 GiB GGUF weights.
@@ -33,7 +35,7 @@ mpl models list
 # Pull a release-pinned GGUF pack with exact commit SHA and SHA-256 verification
 mpl pull keel-sql-warehouse-v1
 
-# Install SHA-256-verified Ballast v0.6.0, bootstrap local TLS/OAGS/metrics, and run live attested inference
+# Install SHA-256-verified Ballast v0.8.1, bootstrap local TLS/OAGS/metrics, and run live attested inference
 mpl ballast install
 mpl ballast init-local
 mpl ballast status
