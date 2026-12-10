@@ -117,7 +117,7 @@ enum Commands {
     },
     /// Report local mindpool-fips build & cryptographic readiness
     FipsCheck,
-    /// Inspect Ballast v0.8.1 attested inference plane, install verified binaries, and run live attested inference
+    /// Inspect Ballast v1.0.2 attested inference plane, install verified binaries, and run live attested inference
     Ballast {
         #[command(subcommand)]
         action: BallastAction,
@@ -169,7 +169,7 @@ enum BundleAction {
 
 #[derive(Debug, Subcommand)]
 enum BallastAction {
-    /// Inspect Ballast v0.8.1 binary, 0o600 UDS, observed ledgers, and hardware TEE readiness
+    /// Inspect Ballast v1.0.2 binary, 0o600 UDS, observed ledgers, and hardware TEE readiness
     Status {
         #[arg(long)]
         fixtures_only: bool,

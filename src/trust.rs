@@ -13,7 +13,7 @@ pub const PINNED_CATALOG_SHA256: &str =
 
 /// Release-pinned SHA-256 digest of `manifests/components.lock` (anti-rollback trust root).
 pub const PINNED_COMPONENTS_LOCK_SHA256: &str =
-    "47252a7e96869274783f5f1e88139e2db50d7dad8da258a9b7816bdb20c047c7";
+    "253ae7e83aa8642a834d66bc0eb9e42196f41237c63756855f9351c0ec105ba4";
 
 /// Hard upper bounds on GGUF header metadata to prevent hostile allocation DoS.
 pub const MAX_GGUF_TENSORS: u64 = 16_384;
@@ -302,7 +302,7 @@ mod tests {
         assert!(lock
             .components
             .iter()
-            .any(|c| c.id == "ballast" && c.version == "v0.8.1" && c.pillar == Pillar::Inference));
+            .any(|c| c.id == "ballast" && c.version == "v1.0.2" && c.pillar == Pillar::Inference));
     }
 
     #[test]
