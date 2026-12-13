@@ -178,11 +178,11 @@ enum BundleAction {
 
 #[derive(Debug, Subcommand)]
 enum BrowserAction {
-    /// Install the pinned guard release after checking the archive digest
+    /// Install the pinned guard release after checking the compiled-in archive digest
     Install {
-        /// Trusted lowercase SHA-256 of the release tar.gz
+        /// Optional lowercase SHA-256 confirmation (must match the compiled-in release pin)
         #[arg(long)]
-        expected_sha256: String,
+        expected_sha256: Option<String>,
         /// Private installation directory (default ~/.mpl/bin)
         #[arg(long)]
         dest: Option<PathBuf>,

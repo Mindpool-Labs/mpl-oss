@@ -38,9 +38,26 @@ pub fn default_guard_binary() -> Result<PathBuf> {
         .join(GUARD))
 }
 
+/// Signed v0.1.0 release archive SHA-256 digests from Mindpool-Labs/oags-browser-guard SHA256SUMS.
+pub const PINNED_BROWSER_ARCHIVE_SHA256_DARWIN_ARM64: &str =
+    "f757a4b1cdb03e003f374ba54d210c8add224d273ee9b0d81e15dc2e8885c85e";
+pub const PINNED_BROWSER_ARCHIVE_SHA256_LINUX_ARM64: &str =
+    "0c99ad199eff75b0fdd0be0db474cbdd8c5bf23a25ed5890844195abd9d11287";
+pub const PINNED_BROWSER_ARCHIVE_SHA256_LINUX_X86_64: &str =
+    "92e64763c9fbfa67c6eb08108d5fc3f548368cd65482a05cc22212efa7a5ab75";
+
+pub fn pinned_archive_sha256(target: &str) -> Result<&'static str> {
+    match target {
+        "aarch64-apple-darwin" => Ok(PINNED_BROWSER_ARCHIVE_SHA256_DARWIN_ARM64),
+        "aarch64-unknown-linux-gnu" => Ok(PINNED_BROWSER_ARCHIVE_SHA256_LINUX_ARM64),
+        "x86_64-unknown-linux-gnu" => Ok(PINNED_BROWSER_ARCHIVE_SHA256_LINUX_X86_64),
+        _ => Err("no pinned release digest for browser guard target".into()),
+    }
+}
+
 #[derive(Debug)]
 pub struct BrowserInstallOptions {
-    pub expected_sha256: String,
+    pub expected_sha256: Option<String>,
     pub dest: Option<PathBuf>,
 }
 
@@ -63,14 +80,23 @@ fn validate_digest(digest: &str) -> Result<()> {
 }
 
 pub fn install_browser_guard_plan(opts: &BrowserInstallOptions) -> Result<BrowserInstallPlan> {
-    validate_digest(&opts.expected_sha256)?;
     let pin = guard_pin()?;
     let target = match (std::env::consts::ARCH, std::env::consts::OS) {
         ("aarch64", "macos") => "aarch64-apple-darwin",
-        ("x86_64", "macos") => "x86_64-apple-darwin",
         ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
         ("x86_64", "linux") => "x86_64-unknown-linux-gnu",
         _ => return Err("unsupported browser guard target".into()),
+    };
+    let pinned_digest = pinned_archive_sha256(target)?;
+    let expected_sha256 = match &opts.expected_sha256 {
+        Some(override_digest) => {
+            validate_digest(override_digest)?;
+            if override_digest != pinned_digest {
+                return Err("expected_sha256 does not match compiled-in release pin".into());
+            }
+            override_digest.clone()
+        }
+        None => pinned_digest.to_string(),
     };
     let binary = match &opts.dest {
         Some(dir) => {
@@ -86,7 +112,7 @@ pub fn install_browser_guard_plan(opts: &BrowserInstallOptions) -> Result<Browse
             pin.repo
         ),
         binary,
-        expected_sha256: opts.expected_sha256.clone(),
+        expected_sha256,
     })
 }
 
@@ -309,7 +335,7 @@ mod tests {
         );
         assert_eq!(pin.license, "Apache-2.0");
         let mut opts = BrowserInstallOptions {
-            expected_sha256: "a".repeat(64),
+            expected_sha256: None,
             dest: None,
         };
         let plan = install_browser_guard_plan(&opts).unwrap();
@@ -320,7 +346,10 @@ mod tests {
             std::env::consts::ARCH
         )));
         assert!(plan.asset_url.ends_with(".tar.gz"));
-        opts.expected_sha256.clear();
+        assert_eq!(plan.expected_sha256.len(), 64);
+        opts.expected_sha256 = Some("a".repeat(64));
+        assert!(install_browser_guard_plan(&opts).is_err());
+        opts.expected_sha256 = Some(String::new());
         assert!(install_browser_guard_plan(&opts).is_err());
     }
 
@@ -339,9 +368,10 @@ mod tests {
         let bytes = archive.into_inner().unwrap().finish().unwrap();
         let mut plan = install_browser_guard_plan(&BrowserInstallOptions {
             dest: Some(tmp.path().join("bin")),
-            expected_sha256: sha256_hex(&bytes),
+            expected_sha256: None,
         })
         .unwrap();
+        plan.expected_sha256 = sha256_hex(&bytes);
         install_archive(&plan, &bytes).unwrap();
         assert_eq!(fs::read(&plan.binary).unwrap(), b"new");
         assert!(!tmp.path().join("bin/ballast").exists());
