@@ -15,6 +15,7 @@ use mpl_oss::ballast::{
     AssuranceTier, BallastAttestOptions, BallastBackend, BallastChatOptions, BallastServeOptions,
     ServePlanOptions, DEFAULT_BALLAST_LISTEN, DEFAULT_BALLAST_URL,
 };
+use mpl_oss::browser::{self, BrowserInstallOptions, BrowserServeOptions};
 use mpl_oss::bundle::{export_bundle, import_bundle};
 use mpl_oss::fips::run_fips_check;
 use mpl_oss::models::{discover_unpinned_hf_repos, pull_pack};
@@ -117,6 +118,14 @@ enum Commands {
     },
     /// Report local mindpool-fips build & cryptographic readiness
     FipsCheck,
+    /// Install and run the isolated OAGS browser guard
+    Browser {
+        /// Absolute path to a guard installed in a custom directory
+        #[arg(long, global = true)]
+        guard_bin: Option<PathBuf>,
+        #[command(subcommand)]
+        action: BrowserAction,
+    },
     /// Inspect Ballast v1.0.2 attested inference plane, install verified binaries, and run live attested inference
     Ballast {
         #[command(subcommand)]
@@ -165,6 +174,139 @@ enum BundleAction {
         #[arg(long)]
         allow_fixtures: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum BrowserAction {
+    /// Install the pinned guard release after checking the archive digest
+    Install {
+        /// Trusted lowercase SHA-256 of the release tar.gz
+        #[arg(long)]
+        expected_sha256: String,
+        /// Private installation directory (default ~/.mpl/bin)
+        #[arg(long)]
+        dest: Option<PathBuf>,
+    },
+    /// Serve MCP over standard input and output
+    #[command(group(clap::ArgGroup::new("policy").required(true).args(["readonly_policy", "operator_sock"])))]
+    Serve {
+        #[arg(long)]
+        chromium_bin: PathBuf,
+        #[arg(long)]
+        chromium_sha256: Option<String>,
+        /// Use the guard's read-only policy
+        #[arg(long)]
+        readonly_policy: bool,
+        /// Use an existing 0o600 operator socket at the path shown by browser status
+        #[arg(long)]
+        operator_sock: Option<PathBuf>,
+        #[command(flatten)]
+        evidence: BrowserEvidence,
+    },
+    /// Check Chromium posture and print the guard's JSON report
+    Doctor {
+        #[arg(long)]
+        chromium_bin: PathBuf,
+        #[arg(long)]
+        chromium_sha256: Option<String>,
+    },
+    /// Verify the browser receipt chain with the guard
+    VerifyLedger(BrowserEvidence),
+    /// Show the pinned release, local binary and isolated state paths
+    Status,
+}
+
+#[derive(Debug, clap::Args, Default)]
+struct BrowserEvidence {
+    /// Receipt ledger (default browser/receipts.jsonl)
+    #[arg(long)]
+    ledger: Option<PathBuf>,
+    /// Verification keys (default browser/keys)
+    #[arg(long)]
+    keys_dir: Option<PathBuf>,
+}
+
+impl BrowserEvidence {
+    fn resolve(self, paths: &RuntimePaths) -> (PathBuf, PathBuf) {
+        (
+            self.ledger
+                .unwrap_or_else(|| paths.browser_dir().join("receipts.jsonl")),
+            self.keys_dir
+                .unwrap_or_else(|| paths.browser_dir().join("keys")),
+        )
+    }
+}
+
+async fn run_browser(
+    paths: &RuntimePaths,
+    guard_bin: Option<PathBuf>,
+    action: BrowserAction,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let binary = || guard_bin.map_or_else(browser::default_guard_binary, Ok);
+    match action {
+        BrowserAction::Install {
+            expected_sha256,
+            dest,
+        } => {
+            let installed = browser::install_browser_guard(&BrowserInstallOptions {
+                expected_sha256,
+                dest,
+            })
+            .await?;
+            println!(
+                "Installed verified browser guard at {}",
+                installed.display()
+            );
+        }
+        BrowserAction::Serve {
+            chromium_bin,
+            chromium_sha256,
+            readonly_policy,
+            operator_sock,
+            evidence,
+        } => {
+            let (ledger, keys_dir) = evidence.resolve(paths);
+            browser::run_browser_serve(
+                paths,
+                &binary()?,
+                &BrowserServeOptions {
+                    chromium_bin,
+                    chromium_sha256,
+                    readonly_policy,
+                    operator_sock,
+                    ledger,
+                    keys_dir,
+                },
+            )?;
+        }
+        BrowserAction::Doctor {
+            chromium_bin,
+            chromium_sha256,
+        } => {
+            let report =
+                browser::run_browser_doctor(&binary()?, &chromium_bin, chromium_sha256.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        BrowserAction::VerifyLedger(evidence) => {
+            let (ledger, keys_dir) = evidence.resolve(paths);
+            browser::run_browser_verify_ledger(&binary()?, &ledger, &keys_dir)?;
+        }
+        BrowserAction::Status => {
+            let bin = binary()?;
+            let (ledger, keys_dir) = BrowserEvidence::default().resolve(paths);
+            let report = serde_json::json!({
+                "pinned_version": browser::PINNED_BROWSER_VERSION,
+                "binary": bin,
+                "binary_present": bin.is_file(),
+                "state_dir": paths.browser_dir(),
+                "operator_socket": mpl_oss::ballast::inspect_private_socket(&paths.browser_operator_socket()),
+                "ledger": ledger,
+                "keys_dir": keys_dir,
+            });
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Subcommand)]
@@ -488,6 +630,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let report = run_fips_check();
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Commands::Browser { guard_bin, action } => run_browser(&paths, guard_bin, action).await?,
         Commands::Ballast { action } => match action {
             BallastAction::Status { fixtures_only } => {
                 let report = ballast_status(&paths, fixtures_only);

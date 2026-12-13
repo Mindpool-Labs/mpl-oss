@@ -1619,6 +1619,22 @@ pub fn extract_verified_ballast_tarball(
     expected_sha256: &str,
     install_dir: &Path,
 ) -> Result<Vec<PathBuf>, BallastError> {
+    extract_verified_release(
+        tarball_bytes,
+        expected_sha256,
+        install_dir,
+        "ballast",
+        Some("ballast-gpu-collector"),
+    )
+}
+
+pub(crate) fn extract_verified_release(
+    tarball_bytes: &[u8],
+    expected_sha256: &str,
+    install_dir: &Path,
+    binary: &'static str,
+    companion: Option<&'static str>,
+) -> Result<Vec<PathBuf>, BallastError> {
     if !is_lower_hex_64(expected_sha256) {
         return Err(BallastError::InvalidArgument(
             "expected SHA-256 must be 64 lowercase hex characters".to_string(),
@@ -1634,24 +1650,12 @@ pub fn extract_verified_ballast_tarball(
         )));
     }
 
-    use std::os::unix::fs::DirBuilderExt;
-    if let Ok(meta) = fs::symlink_metadata(install_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(BallastError::InstallFailed(
-                "install directory must be a regular non-symlink directory".to_string(),
-            ));
-        }
-        if meta.permissions().mode() & 0o077 != 0 {
-            return Err(BallastError::InstallFailed(
-                "install directory must have mode 0o700 or stricter".to_string(),
-            ));
-        }
-    } else {
-        fs::DirBuilder::new().mode(0o700).create(install_dir)?;
-    }
+    crate::runtime_dir::ensure_private_dir(install_dir)
+        .map_err(|e| BallastError::InstallFailed(format!("install directory rejected: {e}")))?;
 
+    use std::os::unix::fs::DirBuilderExt;
     // Stage the full release inside a private 0o700 subdirectory before atomically publishing.
-    let stage_dir = install_dir.join(format!(".ballast-stage.{}", std::process::id()));
+    let stage_dir = install_dir.join(format!(".{binary}-stage.{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&stage_dir)?;
 
     let extract_res = (|| -> Result<Vec<(String, PathBuf)>, BallastError> {
@@ -1693,7 +1697,7 @@ pub fn extract_verified_ballast_tarball(
             let Some(file_name) = rel_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !matches!(file_name, "ballast" | "ballast-gpu-collector") {
+            if file_name != binary && Some(file_name) != companion {
                 continue;
             }
             if staged.contains_key(file_name) {
@@ -1705,18 +1709,23 @@ pub fn extract_verified_ballast_tarball(
             let mut out_file = OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .mode(0o755)
+                .mode(0o700)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&stage_path)?;
-            std::io::copy(&mut entry, &mut out_file)?;
+            let written = std::io::copy(&mut entry, &mut out_file)?;
+            if written == 0 || written != entry.size() {
+                return Err(BallastError::InstallFailed(format!(
+                    "empty or incomplete release binary '{file_name}'"
+                )));
+            }
             out_file.sync_all()?;
             staged.insert(file_name.to_string(), stage_path);
         }
 
-        if !staged.contains_key("ballast") {
-            return Err(BallastError::InstallFailed(
-                "release archive missing required 'ballast' binary".to_string(),
-            ));
+        if !staged.contains_key(binary) {
+            return Err(BallastError::InstallFailed(format!(
+                "release archive missing required '{binary}' binary"
+            )));
         }
         Ok(staged.into_iter().collect())
     })();
@@ -1787,6 +1796,30 @@ async fn download_bounded(
     Ok(buf)
 }
 
+pub(crate) async fn download_release(asset_url: &str) -> Result<Vec<u8>, BallastError> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        if attempt.url().scheme() != "https" {
+            return attempt.error("non-HTTPS redirect rejected");
+        }
+        match attempt.url().host_str() {
+            Some(host) if is_allowed_release_host(host) => attempt.follow(),
+            _ => attempt.error("redirect to non-allowlisted release host rejected"),
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(redirect_policy)
+        .user_agent(concat!("mpl-oss/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| BallastError::InstallFailed(format!("TLS client init failed: {e}")))?;
+
+    download_bounded(&client, asset_url, MAX_RELEASE_TARBALL_BYTES).await
+}
+
 /// Downloads and verifies the pinned (or explicitly SHA-256-pinned) Ballast GitHub release
 /// binary into `<mpl_root>/bin` with zero `PATH` mutation.
 pub async fn install_ballast_release(
@@ -1832,27 +1865,7 @@ pub async fn install_ballast_release(
     let base_url = format!("https://github.com/Mindpool-Labs/ballast/releases/download/{version}");
     let asset_url = format!("{base_url}/{asset_name}");
 
-    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("too many redirects");
-        }
-        if attempt.url().scheme() != "https" {
-            return attempt.error("non-HTTPS redirect rejected");
-        }
-        match attempt.url().host_str() {
-            Some(host) if is_allowed_release_host(host) => attempt.follow(),
-            _ => attempt.error("redirect to non-allowlisted release host rejected"),
-        }
-    });
-
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(redirect_policy)
-        .user_agent(concat!("mpl-oss/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| BallastError::InstallFailed(format!("TLS client init failed: {e}")))?;
-
-    let tarball_bytes = download_bounded(&client, &asset_url, MAX_RELEASE_TARBALL_BYTES).await?;
+    let tarball_bytes = download_release(&asset_url).await?;
     let install_dir = paths.root.join("bin");
     let installed_binaries =
         extract_verified_ballast_tarball(&tarball_bytes, &expected_sha, &install_dir)?;

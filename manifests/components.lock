@@ -35,6 +35,14 @@
       "role": "Local authority, scoped grants, CLI approvals, and Ed25519 evidence chains"
     },
     {
+      "id": "oags-browser-guard",
+      "pillar": "oags",
+      "repo": "https://github.com/Mindpool-Labs/oags-browser-guard",
+      "version": "v0.1.0",
+      "license": "Apache-2.0",
+      "role": "Fail-closed OAGS browser governance guard over FD 3/4 CDP pipe with loopback egress proxy, signed grants/approvals, and Ed25519 receipt chains"
+    },
+    {
       "id": "ballast",
       "pillar": "inference",
       "repo": "https://github.com/Mindpool-Labs/ballast",

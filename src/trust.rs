@@ -13,7 +13,7 @@ pub const PINNED_CATALOG_SHA256: &str =
 
 /// Release-pinned SHA-256 digest of `manifests/components.lock` (anti-rollback trust root).
 pub const PINNED_COMPONENTS_LOCK_SHA256: &str =
-    "253ae7e83aa8642a834d66bc0eb9e42196f41237c63756855f9351c0ec105ba4";
+    "f0b705d0dbee01c4ee823266263c2601928abf8ab71390b11638ee8cc9923c50";
 
 /// Hard upper bounds on GGUF header metadata to prevent hostile allocation DoS.
 pub const MAX_GGUF_TENSORS: u64 = 16_384;
@@ -299,6 +299,9 @@ mod tests {
         let lock = load_pinned_components_lock().expect("pinned lock must load");
         assert!(lock.components.iter().any(|c| c.id == "bowline"));
         assert!(lock.components.iter().any(|c| c.id == "task-runtime"));
+        assert!(lock.components.iter().any(|c| c.id == "oags-browser-guard"
+            && c.version == "v0.1.0"
+            && c.pillar == Pillar::Oags));
         assert!(lock
             .components
             .iter()

@@ -2,6 +2,7 @@
 
 pub mod academy;
 pub mod ballast;
+pub mod browser;
 pub mod bundle;
 pub mod fips;
 pub mod models;

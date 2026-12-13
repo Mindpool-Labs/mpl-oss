@@ -23,7 +23,7 @@ pub enum RuntimeDirError {
 }
 
 /// Manages strictly isolated `0o700` state directories for Pillar 01 (`oips`),
-/// Pillar 02 (`oags`), Ballast attested inference (`ballast`), model cache, and staging.
+/// Pillar 02 (`oags`), Ballast attested inference (`ballast`), browser, model cache, and staging.
 #[derive(Debug, Clone)]
 pub struct RuntimePaths {
     pub root: PathBuf,
@@ -62,6 +62,7 @@ impl RuntimePaths {
         ensure_private_dir(&oags_fixtures_dir)?;
         ensure_private_dir(&ballast_state_dir)?;
         ensure_private_dir(&ballast_fixtures_dir)?;
+        ensure_private_dir(&root.join("browser"))?;
 
         Ok(Self {
             root,
@@ -90,6 +91,15 @@ impl RuntimePaths {
 
     pub fn oags_evidence_log(&self) -> PathBuf {
         self.oags_state_dir.join("oags-evidence.jsonl")
+    }
+
+    pub fn browser_dir(&self) -> PathBuf {
+        self.root.join("browser")
+    }
+
+    /// The guard and operator must use a private 0o600 Unix socket.
+    pub fn browser_operator_socket(&self) -> PathBuf {
+        self.browser_dir().join("operator.sock")
     }
 
     pub fn ballast_socket(&self, service: &str) -> PathBuf {
